@@ -1,12 +1,8 @@
 """Hardware-grounded kinematic validation, smooth retiming, and public-API execution for ARX-X5.
 
-Strictly derived from public ARX-X5 hardware specifications (`X5A.urdf` joint limits,
+Derived from public ARX-X5 hardware specifications (`X5A.urdf` joint limits,
 5.0 rad/s actuator velocity limit at 25 Hz, 0.088 m parallel-jaw span) and public
-`TASK_ENV` observations (`get_obs`, `take_action`, `is_episode_end` only).
-
-Zero RoboDojo-replay-tuned thresholds, zero `DecoupledIKContinuityGuard`, zero
-`auto_bisect`, and zero access to internal evaluator attributes (`robot_manager`,
-`camera_manager`, `step_limit`, `success`, `end_flag`).
+`TASK_ENV` observations (`get_obs`, `take_action`, `is_episode_end`).
 """
 from __future__ import annotations
 

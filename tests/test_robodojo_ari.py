@@ -483,7 +483,7 @@ class TestRoboDojoPureARIMCP(unittest.TestCase):
         self.assertLessEqual(len(rows), 12)
         self.assertGreaterEqual(len(rows), 10)
 
-        # Hardware branch-flip guard rejects > pi/2 rad discontinuous jump at 0 sim steps (no auto_bisect).
+        # Hardware branch-flip guard rejects > pi/2 rad discontinuous jump at 0 sim steps.
         class _MiniArm:
             def __init__(self, side: str):
                 self.side = side

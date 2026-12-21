@@ -1,12 +1,10 @@
 """Pure-ARI EpisodeAPI bridge over RoboDojo's public TASK_ENV interface.
 
-Interacts with `TASK_ENV` strictly through its three public methods:
+Interacts with `TASK_ENV` through its three public methods:
   - `TASK_ENV.get_obs()`
   - `TASK_ENV.take_action(action)`
   - `TASK_ENV.is_episode_end()`
 
-Zero access to `robot_manager`, `camera_manager`, `reward_manager`, `step_lim`,
-`step_limit`, `take_action_cnt`, `success`, `end_flag`, or internal evaluator state.
 Only public RGB, public proprioceptive `obs["state"]`, public instructions, and
 static ARX-X5 hardware calibration cross the tool boundary.
 """

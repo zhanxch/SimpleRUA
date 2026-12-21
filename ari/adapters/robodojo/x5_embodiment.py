@@ -1,10 +1,8 @@
-"""Pure hardware-grounded ARX-X5 dual-arm kinematics & static camera calibration.
+"""Hardware-grounded ARX-X5 dual-arm kinematics & static camera calibration.
 
-Derived strictly from the public ARX-X5 embodiment specification (`X5A.urdf`,
-`dual_x5.yml`, `camera_config.yml`, `robot_config.yml`) using only `numpy` and
-`scipy`. Enables 100% public-interface interaction with `TASK_ENV` (`get_obs`,
-`take_action`, `is_episode_end` only) — zero access to `robot_manager`,
-`camera_manager`, `reward_manager`, `step_limit`, or internal simulator state.
+Derived from the public ARX-X5 embodiment specification (`X5A.urdf`,
+`dual_x5.yml`, `camera_config.yml`, `robot_config.yml`) using `numpy` and
+`scipy`.
 """
 from __future__ import annotations
 
