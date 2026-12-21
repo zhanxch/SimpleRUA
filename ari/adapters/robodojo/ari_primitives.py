@@ -17,7 +17,6 @@ from typing import Any
 import numpy as np
 
 from .ari_guardrails import (
-    GRIPPER_CLOSED_EMPTY_WIDTH_M,
     measure_gripper_proprioception,
 )
 from .kinematics import (
@@ -271,14 +270,7 @@ def execute_ari_pick(api: Any, request: dict[str, Any]) -> dict[str, Any]:
     grip_info, grip_warnings = measure_gripper_proprioception(api)
     side_grip = grip_info.get(side, {}) if isinstance(grip_info, dict) else {}
     meas_w = side_grip.get("measured_width_m")
-    if grasp_grip > 0.15:
-        grasp_status = "open"
-    elif meas_w is None:
-        grasp_status = "verify_visually"
-    elif float(meas_w) >= GRIPPER_CLOSED_EMPTY_WIDTH_M:
-        grasp_status = "holding_verified"
-    else:
-        grasp_status = "closed_empty"
+    grasp_status = "open" if grasp_grip > 0.15 else "closed"
 
     out: dict[str, Any] = {
         "action_space": "dual-arx-x5/pick_and_verify/25hz",
@@ -290,7 +282,6 @@ def execute_ari_pick(api: Any, request: dict[str, Any]) -> dict[str, Any]:
         "stages": stage_receipts,
         "grasp_status": {
             "status": grasp_status,
-            "holding": True if grasp_status == "holding_verified" else (False if grasp_status in ("open", "closed_empty") else None),
             "settled_width_m": meas_w,
             "note": "Verify grasp contact visually in wrist RGB.",
         },
@@ -300,7 +291,7 @@ def execute_ari_pick(api: Any, request: dict[str, Any]) -> dict[str, Any]:
         "action_steps": api.step - before,
         "step": api.step,
         "episode_over": api.over,
-        "stopped_reason": "episode_over" if api.over else ("holding_verified" if grasp_status == "holding_verified" else "completed"),
+        "stopped_reason": "episode_over" if api.over else "completed",
     }
     if grip_info:
         out["gripper_proprioception"] = grip_info

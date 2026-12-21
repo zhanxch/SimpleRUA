@@ -465,7 +465,8 @@ class TestRoboDojoPureARIMCP(unittest.TestCase):
 
         api_pick = _FakeAPI(max_z=0.855)
         res_g = execute_ari_pick(api_pick, {"arm": "right", "tcp_xyz": [0.10, -0.15, 0.80], "clearance_m": 0.10, "lift_m": 0.10})
-        self.assertEqual(res_g["stopped_reason"], "holding_verified")
+        self.assertEqual(res_g["stopped_reason"], "completed")
+        self.assertEqual(res_g["grasp_status"]["status"], "closed")
         self.assertTrue(res_g["fallback_used"])
         self.assertLessEqual(res_g["used_clearance_m"], 0.051)
 

@@ -758,7 +758,7 @@ def register_ari_motion_tools(server: Any, memory: Any, read_only: Any) -> None:
                     compiled_actions = expand_delta_actions(actions, encoding, max_rows=48)
                 elif target_values:
                     compiled_actions, retime_info = compile_targets_with_autoretime(
-                        st_before["action_state"], target_values, max_rows=48, comfort_retime=True
+                        st_before["action_state"], target_values, max_rows=48, comfort_retime=False
                     )
             except ValueError as exc:
                 obs_id = next_obs_id(memory, step_before)

@@ -37,7 +37,6 @@ COMFORT_ROW_ROT_RAD = 0.15
 # Public ARX-X5 parallel-jaw span (URDF joint7/joint8: [0.0, 0.044] m each -> 0.088 m).
 X5_MAX_GRIPPER_WIDTH_M = X5A_MAX_GRIPPER_WIDTH_M
 GRIPPER_CLOSED_CMD_THRESH = 0.10
-GRIPPER_CLOSED_EMPTY_WIDTH_M = 0.004
 
 # Public dual_x5 shoulder base coordinates from dual_x5.yml.
 X5_DEFAULT_SHOULDER_BASE_XYZ: dict[str, tuple[float, float, float]] = {
@@ -88,11 +87,9 @@ def measure_gripper_proprioception(
     api: Any,
     *,
     closed_cmd_thresh: float = GRIPPER_CLOSED_CMD_THRESH,
-    closed_empty_width_m: float = GRIPPER_CLOSED_EMPTY_WIDTH_M,
 ) -> tuple[dict[str, dict[str, Any]], list[str]]:
     """Read gripper proprioception strictly from public `obs['state']` (zero internal manager calls)."""
     per_arm: dict[str, dict[str, Any]] = {}
-    warnings: list[str] = []
 
     for side in ("left", "right"):
         try:
@@ -112,32 +109,9 @@ def measure_gripper_proprioception(
                 measured_width_m = None
 
         opening_norm: float | None = None
-        closed_empty: bool | None = None
-        holding_proxy: bool | None = None
         if measured_width_m is not None:
             opening_norm = round(min(1.0, max(0.0, measured_width_m / X5_MAX_GRIPPER_WIDTH_M)), 4)
-            if cmd > 0.5:
-                status = "open"
-                closed_empty = False
-                holding_proxy = False
-            elif cmd <= closed_cmd_thresh:
-                if measured_width_m <= closed_empty_width_m + 1e-9:
-                    status = "closed_empty"
-                    closed_empty = True
-                    holding_proxy = False
-                else:
-                    status = "holding_proxy"
-                    closed_empty = False
-                    holding_proxy = True
-            else:
-                if measured_width_m <= closed_empty_width_m + 1e-9:
-                    status = "closed_empty"
-                    closed_empty = True
-                    holding_proxy = False
-                else:
-                    status = "partial_or_holding"
-                    closed_empty = False
-                    holding_proxy = True
+            status = "open" if cmd > 0.5 else ("closed" if cmd <= closed_cmd_thresh else "partial")
         else:
             status = "open" if cmd > 0.5 else "commanded_closed_verify_visually"
 
@@ -146,15 +120,8 @@ def measure_gripper_proprioception(
             "measured_width_m": measured_width_m,
             "opening_norm": opening_norm,
             "status": status,
-            "closed_empty": closed_empty,
-            "holding_proxy": holding_proxy,
         }
-        if closed_empty is True and measured_width_m is not None:
-            warnings.append(
-                f"{side} gripper closed_empty warning: commanded={cmd:.2f} with jaw opening="
-                f"{measured_width_m * 1000.0:.1f} mm; verify grasp contact visually via wrist RGB."
-            )
-    return per_arm, warnings
+    return per_arm, []
 
 
 def copy_segment(seg: dict[str, Any], new_steps: int) -> dict[str, Any]:
