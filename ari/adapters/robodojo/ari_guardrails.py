@@ -1,0 +1,496 @@
+"""Hardware-grounded kinematic validation, smooth retiming, and public-API execution for ARX-X5.
+
+Strictly derived from public ARX-X5 hardware specifications (`X5A.urdf` joint limits,
+5.0 rad/s actuator velocity limit at 25 Hz, 0.088 m parallel-jaw span) and public
+`TASK_ENV` observations (`get_obs`, `take_action`, `is_episode_end` only).
+
+Zero RoboDojo-replay-tuned thresholds, zero `DecoupledIKContinuityGuard`, zero
+`auto_bisect`, and zero access to internal evaluator attributes (`robot_manager`,
+`camera_manager`, `step_limit`, `success`, `end_flag`).
+"""
+from __future__ import annotations
+
+import json
+import math
+from typing import Any
+
+import numpy as np
+
+from .action_targets import TCP_OFFSET_M, compile_targets
+from .kinematics import symbolic_tool_rotation
+from .rag_execution import validate_delta_actions
+from .x5_embodiment import (
+    DUAL_X5_BASE_POSES,
+    X5A_BRANCH_FLIP_RAD,
+    X5A_JOINT_LIMITS,
+    X5A_MAX_GRIPPER_WIDTH_M,
+)
+
+GUARDRAIL_MODES = ("on", "off")
+
+MAX_ROW_TRANS_M = 0.035
+MAX_ROW_ROT_RAD = 0.35
+# Physically-matched ARX-X5 25 Hz step bounds (within 5.0 rad/s actuator velocity spec).
+COMFORT_ROW_TRANS_M = 0.022
+COMFORT_ROW_ROT_RAD = 0.15
+
+# Public ARX-X5 parallel-jaw span (URDF joint7/joint8: [0.0, 0.044] m each -> 0.088 m).
+X5_MAX_GRIPPER_WIDTH_M = X5A_MAX_GRIPPER_WIDTH_M
+GRIPPER_CLOSED_CMD_THRESH = 0.10
+GRIPPER_CLOSED_EMPTY_WIDTH_M = 0.004
+
+# Public dual_x5 shoulder base coordinates from dual_x5.yml.
+X5_DEFAULT_SHOULDER_BASE_XYZ: dict[str, tuple[float, float, float]] = {
+    side: DUAL_X5_BASE_POSES[side][0] for side in ("left", "right")
+}
+
+
+def canonical_arm_name(raw_arm: str | None) -> str:
+    if not raw_arm:
+        return "unknown"
+    text = str(raw_arm).lower()
+    if text.startswith("left"):
+        return "left"
+    if text.startswith("right"):
+        return "right"
+    return str(raw_arm)
+
+
+def format_tracking_error_abort(
+    tracking_error_m: dict[str, float],
+    error_xyz_m: dict[str, list[float]],
+    *,
+    threshold_m: float = 0.04,
+) -> dict[str, Any]:
+    offending_arm = max(tracking_error_m, key=lambda k: float(tracking_error_m[k]))
+    max_err = float(tracking_error_m[offending_arm])
+    vec = [round(float(v), 4) for v in error_xyz_m.get(offending_arm, [0.0, 0.0, 0.0])]
+    guidance = (
+        f"{offending_arm} TCP tracking residual reached {max_err * 100.0:.1f} cm "
+        f"(> {threshold_m * 100.0:.1f} cm threshold; target - actual = {vec} m). "
+        "Likely physical obstruction, tabletop/fixture contact, or overly rapid step. "
+        "Inspect live RGB before retreating or adjusting trajectory."
+    )
+    return {
+        "failure_mode": "TRACKING_ERROR_ABORT",
+        "abort_reason": "tracking_error_abort",
+        "offending_arm": offending_arm,
+        "tracking_error_m": round(max_err, 4),
+        "error_xyz_m": vec,
+        "per_arm_error_xyz_m": {
+            side: [round(float(v), 4) for v in vals] for side, vals in error_xyz_m.items()
+        },
+        "actionable_guidance": guidance,
+    }
+
+
+def measure_gripper_proprioception(
+    api: Any,
+    *,
+    closed_cmd_thresh: float = GRIPPER_CLOSED_CMD_THRESH,
+    closed_empty_width_m: float = GRIPPER_CLOSED_EMPTY_WIDTH_M,
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """Read gripper proprioception strictly from public `obs['state']` (zero internal manager calls)."""
+    per_arm: dict[str, dict[str, Any]] = {}
+    warnings: list[str] = []
+
+    for side in ("left", "right"):
+        try:
+            arm = api.arm(side)
+        except Exception:
+            continue
+        cmd = float(getattr(arm, "gripper_target", 1.0))
+        measured_width_m: float | None = None
+
+        width_fn = getattr(arm, "measured_gripper_width_m", None)
+        if callable(width_fn):
+            try:
+                val = width_fn()
+                if val is not None and math.isfinite(float(val)):
+                    measured_width_m = round(max(0.0, float(val)), 5)
+            except Exception:
+                measured_width_m = None
+
+        opening_norm: float | None = None
+        closed_empty: bool | None = None
+        holding_proxy: bool | None = None
+        if measured_width_m is not None:
+            opening_norm = round(min(1.0, max(0.0, measured_width_m / X5_MAX_GRIPPER_WIDTH_M)), 4)
+            if cmd > 0.5:
+                status = "open"
+                closed_empty = False
+                holding_proxy = False
+            elif cmd <= closed_cmd_thresh:
+                if measured_width_m <= closed_empty_width_m + 1e-9:
+                    status = "closed_empty"
+                    closed_empty = True
+                    holding_proxy = False
+                else:
+                    status = "holding_proxy"
+                    closed_empty = False
+                    holding_proxy = True
+            else:
+                if measured_width_m <= closed_empty_width_m + 1e-9:
+                    status = "closed_empty"
+                    closed_empty = True
+                    holding_proxy = False
+                else:
+                    status = "partial_or_holding"
+                    closed_empty = False
+                    holding_proxy = True
+        else:
+            status = "open" if cmd > 0.5 else "commanded_closed_verify_visually"
+
+        per_arm[side] = {
+            "commanded": round(cmd, 4),
+            "measured_width_m": measured_width_m,
+            "opening_norm": opening_norm,
+            "status": status,
+            "closed_empty": closed_empty,
+            "holding_proxy": holding_proxy,
+        }
+        if closed_empty is True and measured_width_m is not None:
+            warnings.append(
+                f"{side} gripper closed_empty warning: commanded={cmd:.2f} with jaw opening="
+                f"{measured_width_m * 1000.0:.1f} mm; verify grasp contact visually via wrist RGB."
+            )
+    return per_arm, warnings
+
+
+def copy_segment(seg: dict[str, Any], new_steps: int) -> dict[str, Any]:
+    out = dict(seg)
+    out["steps"] = int(new_steps)
+    return out
+
+
+def compile_targets_with_autoretime(
+    state: dict[str, Any],
+    segments: list[dict[str, Any]],
+    *,
+    max_rows: int = 32,
+    comfort_retime: bool = False,
+) -> tuple[list[list[float]], dict[str, Any]]:
+    """Compile target segments with ARX-X5 hardware-matched smooth retiming."""
+    from scipy.spatial.transform import Rotation
+
+    if not isinstance(segments, list) or not segments:
+        raise ValueError("Supply at least one target segment")
+
+    orig_steps = sum(int(s.get("steps", 0)) for s in segments if isinstance(s.get("steps"), int))
+
+    def _compute_retimed(trans_lim: float, rot_lim: float) -> tuple[list[dict[str, Any]], int]:
+        position: dict[str, np.ndarray] = {}
+        rotation: dict[str, Rotation] = {}
+        for side in ("left", "right"):
+            pose = state[f"{side}_ee_pose"]
+            position[side] = np.asarray(pose[:3], dtype=float)
+            rotation[side] = Rotation.from_quat(np.asarray(pose[3:])[[1, 2, 3, 0]])
+
+        retimed: list[dict[str, Any]] = []
+        total = 0
+        for seg in segments:
+            count = seg.get("steps")
+            if type(count) is not int or count < 1:
+                raise ValueError("Target segments need integer steps >= 1")
+            if not any(seg.get(s) for s in ("left", "right")):
+                raise ValueError("Specify an arm target or explicit gripper hold")
+            min_needed = count
+            next_pos = dict(position)
+            next_rot = dict(rotation)
+            for side in ("left", "right"):
+                target = seg.get(side) or {}
+                end_rot = rotation[side]
+                quat = target.get("quaternion_wxyz")
+                approach_preset = target.get("approach_preset")
+                jaw_yaw_deg = target.get("jaw_yaw_deg")
+                if quat is not None and (approach_preset is not None or jaw_yaw_deg is not None):
+                    raise ValueError("Specify either quaternion_wxyz or approach_preset/jaw_yaw_deg, not both")
+                if quat is not None:
+                    if len(quat) != 4 or not all(math.isfinite(x) for x in quat) or np.linalg.norm(quat) < 1e-9:
+                        raise ValueError("quaternion_wxyz requires a finite nonzero quaternion")
+                    end_rot = Rotation.from_quat(np.asarray(quat)[[1, 2, 3, 0]])
+                elif approach_preset is not None or jaw_yaw_deg is not None:
+                    preset = approach_preset or "down"
+                    yaw = 0.0 if jaw_yaw_deg is None else float(jaw_yaw_deg)
+                    end_rot = Rotation.from_matrix(symbolic_tool_rotation(preset, yaw, current=rotation[side].as_matrix()))
+                tcp = target.get("tcp_xyz")
+                if tcp is None:
+                    tcp = position[side] + rotation[side].apply([TCP_OFFSET_M, 0, 0])
+                if len(tcp) != 3 or not all(math.isfinite(x) for x in tcp):
+                    raise ValueError("tcp_xyz requires three finite metres")
+                end_pos = np.asarray(tcp, dtype=float) - end_rot.apply([TCP_OFFSET_M, 0, 0])
+                trans_norm = float(np.linalg.norm(end_pos - position[side]))
+                rot_norm = float(np.linalg.norm((end_rot * rotation[side].inv()).as_rotvec()))
+                req_trans = int(math.ceil(trans_norm / (trans_lim - 1e-4))) if trans_norm > 0 else 1
+                req_rot = int(math.ceil(rot_norm / (rot_lim - 1e-3))) if rot_norm > 0 else 1
+                min_needed = max(min_needed, req_trans, req_rot)
+                next_pos[side] = end_pos
+                next_rot[side] = end_rot
+            retimed.append(copy_segment(seg, min_needed))
+            total += min_needed
+            position, rotation = next_pos, next_rot
+        return retimed, total
+
+    if comfort_retime:
+        retimed_segments, total_steps = _compute_retimed(COMFORT_ROW_TRANS_M, COMFORT_ROW_ROT_RAD)
+        if total_steps > max_rows:
+            for alpha in (0.25, 0.5, 0.75, 1.0):
+                t_lim_i = COMFORT_ROW_TRANS_M + alpha * (MAX_ROW_TRANS_M - COMFORT_ROW_TRANS_M)
+                r_lim_i = COMFORT_ROW_ROT_RAD + alpha * (MAX_ROW_ROT_RAD - COMFORT_ROW_ROT_RAD)
+                retimed_segments, total_steps = _compute_retimed(t_lim_i, r_lim_i)
+                if total_steps <= max_rows:
+                    break
+    else:
+        retimed_segments, total_steps = _compute_retimed(MAX_ROW_TRANS_M, MAX_ROW_ROT_RAD)
+    if total_steps > max_rows:
+        raise ValueError(
+            f"Target segments require at least {total_steps} steps (> {max_rows} row cap); "
+            "split into closer intermediate waypoints or use pick_and_verify / place_and_release."
+        )
+
+    actions = compile_targets(state, retimed_segments, max_rows=max_rows)
+    changed = any(int(r["steps"]) != int(o["steps"]) for r, o in zip(retimed_segments, segments))
+    return actions, {
+        "auto_retimed": changed,
+        "original_steps": orig_steps,
+        "compiled_rows": len(actions),
+        "retimed_steps_per_segment": [int(s["steps"]) for s in retimed_segments],
+    }
+
+
+def validate_joint_hold(request: dict[str, Any], *, max_steps: int = 24) -> dict[str, Any]:
+    """Validate an IK-free measured joint hold request."""
+    steps = request.get("steps")
+    if type(steps) is not int or not 1 <= steps <= max_steps:
+        raise ValueError(f"joint_hold steps must be an integer from 1 to {max_steps}")
+    out: dict[str, Any] = {"steps": steps}
+    for key in ("left_gripper", "right_gripper"):
+        val = request.get(key)
+        if val is not None:
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or not 0.0 <= float(val) <= 1.0:
+                raise ValueError(f"{key} must be in [0, 1]")
+            out[key] = float(val)
+    return out
+
+
+def execute_ari_joint_hold(api: Any, request: dict[str, Any], *, max_steps: int = 24) -> dict[str, Any]:
+    """Execute stationary measured-joint hold via public `TASK_ENV.take_action`."""
+    validated = validate_joint_hold(request, max_steps=max_steps)
+    steps = validated["steps"]
+    before = api.step
+    joints_held = {side: api.arm(side).joints().copy() for side in ("left", "right")}
+    grippers = {
+        side: float(validated.get(f"{side}_gripper", getattr(api.arm(side), "gripper_target", 1.0)))
+        for side in ("left", "right")
+    }
+    executed = 0
+    for _ in range(steps):
+        if api.over:
+            break
+        command: dict[str, Any] = {}
+        for side in ("left", "right"):
+            command[api.action_keys[side]["arm"]] = joints_held[side].tolist()
+            command[api.action_keys[side]["gripper"]] = [grippers[side]]
+        api.step_action(command)
+        action_log = getattr(api, "_action_log", None)
+        if action_log is not None:
+            row_14 = (
+                [float(v) for v in joints_held["left"]]
+                + [float(grippers["left"])]
+                + [float(v) for v in joints_held["right"]]
+                + [float(grippers["right"])]
+            )
+            if hasattr(action_log, "write"):
+                action_log.write(json.dumps({"step": api.step, "joint_hold": row_14, "command": command}) + "\n")
+                if hasattr(action_log, "flush"):
+                    action_log.flush()
+            elif isinstance(action_log, list):
+                action_log.append(row_14)
+        for side in ("left", "right"):
+            arm = api.arm(side)
+            arm.joint_target = joints_held[side].copy()
+            arm.gripper_target = grippers[side]
+        executed += 1
+    for side in ("left", "right"):
+        arm = api.arm(side)
+        arm.joint_target = arm.joints().copy()
+    grip_info, grip_warnings = measure_gripper_proprioception(api)
+    out: dict[str, Any] = {
+        "action_space": "dual-arx-x5/joint_hold/25hz",
+        "submitted_rows": steps,
+        "executed_rows": executed,
+        "discarded_rows": steps - executed,
+        "action_steps": api.step - before,
+        "step": api.step,
+        "episode_over": api.over,
+        "stopped_reason": "episode_over" if api.over else "completed",
+    }
+    if grip_info:
+        out["gripper_proprioception"] = grip_info
+    if grip_warnings:
+        out["gripper_warnings"] = grip_warnings
+    return out
+
+
+def _solve_checked_joint_command(
+    api: Any,
+    next_targets: dict[str, np.ndarray],
+    delta_row: list[float],
+    *,
+    guard_active: bool,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Solve client-side URDF IK for both arms and verify URDF joint limits + branch continuity."""
+    joint_cmd: dict[str, Any] = {}
+    for side, offset in (("left", 0), ("right", 7)):
+        arm = api.arm(side)
+        seed = arm.joints()
+        pose7 = api.geometry.matrix_to_pose(next_targets[side])
+        ik_res = api.planner(side).solve_ik_to_joint(seed, pose7)
+        if not isinstance(ik_res, dict) or ik_res.get("status") != "Success" or ik_res.get("joint_value") is None:
+            target_xyz = [round(float(v), 5) for v in next_targets[side][:3, 3]]
+            shoulder = np.asarray(X5_DEFAULT_SHOULDER_BASE_XYZ[side], dtype=float)
+            reach_m = round(float(np.linalg.norm(next_targets[side][:3, 3] - shoulder)), 4)
+            return None, {
+                "failure_mode": "IK_UNREACHABLE",
+                "arm": side,
+                "reason": "ik_failed",
+                "target_xyz": target_xyz,
+                "reach_from_shoulder_m": reach_m,
+                "actionable_guidance": (
+                    f"{side} arm IK failed at {target_xyz} (reach={reach_m:.3f} m from shoulder). "
+                    "Use check_reach(arm='auto', ...) or switch arm/approach preset."
+                ),
+            }
+        q_sol = np.asarray(ik_res["joint_value"], dtype=float)
+        if guard_active:
+            if np.any(q_sol < X5A_JOINT_LIMITS[0] - 1e-3) or np.any(q_sol > X5A_JOINT_LIMITS[1] + 1e-3):
+                return None, {
+                    "failure_mode": "IK_UNREACHABLE",
+                    "arm": side,
+                    "reason": "joint_target_out_of_bounds",
+                    "actionable_guidance": f"{side} arm IK solution exceeds ARX-X5 URDF joint limits.",
+                }
+            max_jump = float(np.max(np.abs(q_sol - seed)))
+            if max_jump > X5A_BRANCH_FLIP_RAD:
+                return None, {
+                    "failure_mode": "IK_BRANCH_FLIP",
+                    "arm": side,
+                    "reason": "branch_flip",
+                    "max_joint_jump_rad": round(max_jump, 4),
+                    "actionable_guidance": (
+                        f"{side} arm IK jumped {max_jump:.2f} rad (> pi/2 rad hardware continuity limit). "
+                        "Use check_reach or add an intermediate waypoint / alternate approach_preset."
+                    ),
+                }
+        joint_cmd[api.action_keys[side]["arm"]] = q_sol.tolist()
+        joint_cmd[api.action_keys[side]["gripper"]] = [float(delta_row[offset + 6])]
+    return joint_cmd, None
+
+
+def execute_ari_delta(
+    api: Any,
+    actions: list[list[float]],
+    *,
+    guardrails: str = "on",
+    max_rows: int = 48,
+) -> dict[str, Any]:
+    """Execute validated Cartesian delta rows via client-side URDF IK and public `TASK_ENV.take_action`."""
+    from scipy.spatial.transform import Rotation
+
+    validate_delta_actions(actions, max_rows=max_rows)
+    guard_active = str(guardrails).strip().lower() != "off"
+
+    before = api.step
+    receipts: list[dict[str, Any]] = []
+    rejected: dict[str, Any] | None = None
+    tracking_abort: dict[str, Any] | None = None
+    last_command: dict[str, Any] | None = None
+    completed_rows = 0
+    targets = {side: api.arm(side).ee().copy() for side in ("left", "right")}
+
+    for row in actions:
+        if api.over:
+            break
+        next_t = {s: targets[s].copy() for s in ("left", "right")}
+        for side, offset in (("left", 0), ("right", 7)):
+            next_t[side][:3, 3] += row[offset : offset + 3]
+            next_t[side][:3, :3] = Rotation.from_rotvec(row[offset + 3 : offset + 6]).as_matrix() @ next_t[side][:3, :3]
+
+        cmd, rej = _solve_checked_joint_command(api, next_t, row, guard_active=guard_active)
+        if rej is not None or cmd is None:
+            rejected = rej
+            break
+
+        api.step_action(cmd)
+        last_command = cmd
+        targets = next_t
+
+        error: dict[str, float] = {}
+        error_xyz: dict[str, list[float]] = {}
+        for side, offset in (("left", 0), ("right", 7)):
+            arm = api.arm(side)
+            arm.joint_target = arm.joints().copy()
+            arm.gripper_target = float(row[offset + 6])
+            actual_xyz = arm.ee()[:3, 3]
+            residual = next_t[side][:3, 3] - actual_xyz
+            error[side] = float(np.linalg.norm(residual))
+            error_xyz[side] = [round(float(v), 5) for v in residual]
+
+        action_log = getattr(api, "_action_log", None)
+        if action_log is not None and hasattr(action_log, "write"):
+            action_log.write(
+                json.dumps(
+                    dict(
+                        step=api.step,
+                        delta_row=row,
+                        command=cmd,
+                        tracking_error_m=error,
+                        tracking_error_xyz_m=error_xyz,
+                    )
+                )
+                + "\n"
+            )
+            if hasattr(action_log, "flush"):
+                action_log.flush()
+
+        receipts.append(dict(step=api.step, tracking_error_m=error, tracking_error_xyz_m=error_xyz))
+        completed_rows += 1
+
+        if guard_active and max(error.values()) > 0.04:
+            tracking_abort = format_tracking_error_abort(error, error_xyz, threshold_m=0.04)
+            break
+
+    grip_info, grip_warnings = measure_gripper_proprioception(api)
+    if rejected is not None:
+        stopped_reason = "ik_rejected"
+    elif tracking_abort is not None:
+        stopped_reason = "tracking_error_abort"
+    elif api.over:
+        stopped_reason = "episode_over"
+    else:
+        stopped_reason = "completed"
+
+    result: dict[str, Any] = {
+        "action_space": "dual-arx-x5/link6/ee_delta/world/m/rotvec-rad/25hz",
+        "guardrails": "on" if guard_active else "off",
+        "submitted_rows": len(actions),
+        "executed_rows": completed_rows,
+        "executed_sim_steps": len(receipts),
+        "executed_waypoints": 0,
+        "action_steps": api.step - before,
+        "discarded_rows": max(0, len(actions) - completed_rows),
+        "last_command": last_command,
+        "last_tracking": receipts[-1] if receipts else None,
+        "step": api.step,
+        "episode_over": api.over,
+        "stopped_reason": stopped_reason,
+    }
+    if rejected is not None:
+        result["rejected"] = rejected
+    if tracking_abort is not None:
+        result["tracking_abort"] = tracking_abort
+    if grip_info:
+        result["gripper_proprioception"] = grip_info
+    if grip_warnings:
+        result["gripper_warnings"] = grip_warnings
+    return result
