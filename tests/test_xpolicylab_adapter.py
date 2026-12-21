@@ -23,13 +23,6 @@ from ari.adapters.robodojo.ari_mcp import (
 )
 from ari.adapters.robodojo.episode_api import _blank_cameras
 from ari.adapters.robodojo.mcp.session import EpisodeMemory
-from ari.runner.pure_api_runner import (
-    DEFAULT_IMAGE_PRUNE_TRIGGER,
-    DEFAULT_KEEP_RECENT_IMAGES,
-    _call_chat_completions,
-    _parse_sse_chat_completion,
-    run_pure_api_episode,
-)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -121,8 +114,7 @@ class TestXPolicyLabAndComplianceFixes(unittest.TestCase):
         self.assertEqual(cfg["obs_reuse"], "on")
         self.assertEqual(cfg["require_plan"], "off")
         self.assertEqual(cfg["reasoning_effort"], "xhigh")
-        self.assertEqual(cfg["max_images_in_context"], DEFAULT_KEEP_RECENT_IMAGES)
-        self.assertEqual(cfg["image_prune_trigger"], DEFAULT_IMAGE_PRUNE_TRIGGER)
+        self.assertEqual(cfg["mcp_tool_timeout_sec"], 600)
 
         m = model_mod.Model(cfg)
         self.assertIsNone(m.reset())
@@ -201,182 +193,6 @@ class TestXPolicyLabAndComplianceFixes(unittest.TestCase):
             self.assertEqual(len(lines), 3)
             self.assertEqual(len(lines[0]["joint_hold"]), 14)
             self.assertIn("command", lines[0])
-
-    def test_sse_truncation_preserves_partial_chunks_and_socket_hard_deadline(self) -> None:
-        truncated = [b'data: {"id":"1","choices":[{"delta":{"content":"partial"}}]}\n']
-        with self.assertRaises(OSError) as ctx:
-            _parse_sse_chat_completion(truncated)
-        partial = getattr(ctx.exception, "partial_response", None)
-        self.assertIsNotNone(partial)
-        self.assertTrue(partial["truncated"])
-        self.assertEqual(partial["choices"][0]["message"]["content"], "partial")
-        self.assertEqual(len(partial["_stream_chunks"]), 1)
-
-        # Verify _call_chat_completions passes partial chunks to on_attempt (never response=None)
-        class _FakeSSEResp:
-            status = 200
-            headers = {"Content-Type": "text/event-stream"}
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                return False
-
-            def __iter__(self):
-                return iter(truncated)
-
-        attempts: list[dict] = []
-        with mock.patch("urllib.request.urlopen", return_value=_FakeSSEResp()):
-            with self.assertRaises(RuntimeError):
-                _call_chat_completions(
-                    base_url="https://example.invalid/v1",
-                    api_key="test-key",
-                    payload={"model": "m", "messages": []},
-                    timeout=5.0,
-                    max_retries=0,
-                    on_attempt=lambda **kw: attempts.append(kw),
-                )
-        self.assertEqual(len(attempts), 1)
-        self.assertIsNotNone(attempts[0]["response"])
-        self.assertTrue(attempts[0]["response"]["truncated"])
-
-        # Verify socket timeout is tightened before blocking read
-        timeouts: list[float] = []
-
-        class _FakeSock:
-            def settimeout(self, t: float) -> None:
-                timeouts.append(t)
-
-        class _SlowSSEResp:
-            def __init__(self):
-                self._sock = _FakeSock()
-
-            def __iter__(self):
-                return self
-
-            def __next__(self):
-                raise TimeoutError("socket read timed out")
-
-        with self.assertRaises(TimeoutError):
-            _parse_sse_chat_completion(_SlowSSEResp(), deadline_monotonic=time.monotonic() + 2.0)
-        self.assertTrue(timeouts and timeouts[0] <= 2.1)
-
-        # Verify ConnectionResetError mid-stream preserves partial chunks into on_attempt
-        class _ResetSSEResp:
-            status = 200
-            headers = {"Content-Type": "text/event-stream"}
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                return False
-
-            def __iter__(self):
-                yield truncated[0]
-                raise ConnectionResetError("peer reset connection")
-
-        reset_attempts: list[dict] = []
-        with mock.patch("urllib.request.urlopen", return_value=_ResetSSEResp()):
-            with self.assertRaises(RuntimeError):
-                _call_chat_completions(
-                    base_url="https://example.invalid/v1",
-                    api_key="test-key",
-                    payload={"model": "m", "messages": []},
-                    timeout=5.0,
-                    max_retries=0,
-                    on_attempt=lambda **kw: reset_attempts.append(kw),
-                )
-        self.assertEqual(len(reset_attempts), 1)
-        self.assertIsNotNone(reset_attempts[0]["response"])
-        self.assertEqual(reset_attempts[0]["response"]["choices"][0]["message"]["content"], "partial")
-
-        # Verify watchdog interruption through a real blocking HTTPResponse /
-        # BufferedReader stream, including sandboxes that forbid socket I/O.
-        import http.client
-        import threading as _threading
-
-        srv_sock, cli_sock = _blocking_stream_pair()
-        stop_trickle = _threading.Event()
-
-        def _trickle_server() -> None:
-            try:
-                srv_sock.sendall(
-                    b"HTTP/1.1 200 OK\r\n"
-                    b"Content-Type: text/event-stream\r\n"
-                    b"Transfer-Encoding: chunked\r\n\r\n"
-                )
-                first = b'data: {"id":"tr","choices":[{"delta":{"content":"hi"}}]}\n'
-                srv_sock.sendall(f"{len(first):x}\r\n".encode() + first + b"\r\n")
-                # Trickle single bytes without newline indefinitely
-                while not stop_trickle.is_set():
-                    srv_sock.sendall(b"1\r\nx\r\n")
-                    time.sleep(0.05)
-            except OSError:
-                pass
-            finally:
-                try:
-                    srv_sock.close()
-                except OSError:
-                    pass
-
-        t_srv = _threading.Thread(target=_trickle_server, daemon=True)
-        t_srv.start()
-        try:
-            http_resp = http.client.HTTPResponse(cli_sock)
-            http_resp.begin()
-            t0 = time.monotonic()
-            with self.assertRaises(TimeoutError) as ctx:
-                _parse_sse_chat_completion(http_resp, deadline_monotonic=t0 + 0.25)
-            elapsed = time.monotonic() - t0
-            self.assertLess(elapsed, 0.55)
-            partial = getattr(ctx.exception, "partial_response", None)
-            self.assertIsNotNone(partial)
-            self.assertEqual(partial["choices"][0]["message"]["content"], "hi")
-        finally:
-            stop_trickle.set()
-            try:
-                cli_sock.close()
-            except OSError:
-                pass
-            t_srv.join(timeout=2.0)
-
-    def test_explicit_api_key_env_resolves_dotenv_base_url(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            env_path = Path(td) / ".env"
-            env_path.write_text("OPENAI_BASE_URL=https://custom-endpoint.example/v1\n", encoding="utf-8")
-            out_dir = Path(td) / "ep"
-            seen: dict[str, str] = {}
-
-            def _fake_chat(**kwargs):
-                seen["base_url"] = kwargs["base_url"]
-                seen["api_key"] = kwargs["api_key"]
-                return (
-                    {
-                        "id": "chat-1",
-                        "model": "m",
-                        "choices": [{"index": 0, "message": {"role": "assistant", "content": "done"}, "finish_reason": "stop"}],
-                        "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
-                    },
-                    200,
-                    0,
-                )
-
-            with mock.patch.dict(os.environ, {"TEST_CUSTOM_API_KEY": "sk-test-123"}, clear=True):
-                with mock.patch("ari.runner.pure_api_runner.StreamableHTTPMCPClient.initialize", return_value={}), \
-                        mock.patch("ari.runner.pure_api_runner.StreamableHTTPMCPClient.list_tools", return_value=[]), \
-                        mock.patch("ari.runner.pure_api_runner._call_chat_completions", side_effect=_fake_chat):
-                    summary = run_pure_api_episode(
-                        mcp_url="http://127.0.0.1:1/mcp",
-                        prompt="test",
-                        output_dir=out_dir,
-                        api_key_env="TEST_CUSTOM_API_KEY",
-                        env_file=env_path,
-                    )
-            self.assertEqual(seen["base_url"], "https://custom-endpoint.example/v1")
-            self.assertEqual(seen["api_key"], "sk-test-123")
-            self.assertEqual(summary["base_url"], "https://custom-endpoint.example/v1")
 
     def test_blank_cameras_inline_without_roboicl(self) -> None:
         good_rgb = np.full((16, 16, 3), 120, dtype=np.uint8)
@@ -514,7 +330,7 @@ class TestXPolicyLabAndComplianceFixes(unittest.TestCase):
             # 1) Default YAML load + assistant_stop leaves evaluator internal state untouched
             env = _PublicOnlyTaskEnv()
             with mock.patch.dict(os.environ, {"RUI_RESULT_DIR": td}, clear=False):
-                with mock.patch.object(deploy_mod, "run_pure_api_episode", _fake_runner):
+                with mock.patch.object(deploy_mod, "run_codex_episode", _fake_runner):
                     summary = deploy_mod.eval_one_episode(env, None)
             self.assertIsNone(summary["error"])
             self.assertTrue(env._success[0])
@@ -525,8 +341,7 @@ class TestXPolicyLabAndComplianceFixes(unittest.TestCase):
             self.assertTrue((ep_dir / "actions.jsonl").is_file())
             self.assertTrue((ep_dir / "commands.jsonl").is_file())
             self.assertTrue((ep_dir / "xpolicylab_episode_summary.json").is_file())
-            self.assertEqual(summary["effective_config"]["request_timeout"], 300.0)
-            self.assertEqual(summary["effective_config"]["max_retries"], 8)
+            self.assertEqual(summary["effective_config"]["mcp_tool_timeout_sec"], 600)
 
             # 2) Runner error records error in summary without mutating evaluator internal state
             env_err = _PublicOnlyTaskEnv()
@@ -535,7 +350,7 @@ class TestXPolicyLabAndComplianceFixes(unittest.TestCase):
                 raise RuntimeError("boom")
 
             with mock.patch.dict(os.environ, {"RUI_RESULT_DIR": td}, clear=False):
-                with mock.patch.object(deploy_mod, "run_pure_api_episode", _failing_runner):
+                with mock.patch.object(deploy_mod, "run_codex_episode", _failing_runner):
                     summary_err = deploy_mod.eval_one_episode(env_err, None)
             self.assertIn("RuntimeError: boom", summary_err["error"])
             self.assertTrue(env_err._success[0])
@@ -550,7 +365,7 @@ class TestXPolicyLabAndComplianceFixes(unittest.TestCase):
                 return {"completed_turns": 2, "failed_turns": 0, "stopped_reason": "episode_over"}
 
             with mock.patch.dict(os.environ, {"RUI_RESULT_DIR": td}, clear=False):
-                with mock.patch.object(deploy_mod, "run_pure_api_episode", _solving_runner):
+                with mock.patch.object(deploy_mod, "run_codex_episode", _solving_runner):
                     summary_ok = deploy_mod.eval_one_episode(env_ok, None)
             self.assertIsNone(summary_ok["error"])
             self.assertTrue(env_ok._success[0])
@@ -565,7 +380,7 @@ class TestXPolicyLabAndComplianceFixes(unittest.TestCase):
             cfg_to = deploy_mod.load_deploy_config()
             cfg_to["result_dir"] = td
             cfg_to["max_wall_seconds"] = -59.95
-            with mock.patch.object(deploy_mod, "run_pure_api_episode", _slow_runner):
+            with mock.patch.object(deploy_mod, "run_codex_episode", _slow_runner):
                 summary_to = deploy_mod.eval_one_episode(env_to, None, deploy_cfg=cfg_to)
             self.assertIn("TimeoutError", str(summary_to["error"]))
             self.assertTrue(env_to._success[0])
@@ -604,8 +419,7 @@ class TestXPolicyLabAndComplianceFixes(unittest.TestCase):
         deploy_mod = _load_module("deploy/robodojo_xpolicylab/deploy.py", "xpl_rui_deploy_dbg")
 
         cfg = deploy_mod.load_deploy_config()
-        self.assertEqual(cfg["request_timeout"], 300)
-        self.assertEqual(cfg["max_retries"], 8)
+        self.assertEqual(cfg["mcp_tool_timeout_sec"], 600)
 
         # Verify packaging completeness
         pkg_dir = REPO_ROOT / "deploy" / "robodojo_xpolicylab"
@@ -614,7 +428,6 @@ class TestXPolicyLabAndComplianceFixes(unittest.TestCase):
             "deploy.py",
             "deploy.yml",
             "model.py",
-            "codex_broker_client.py",
             "eval.sh",
             "setup_eval_policy_server.sh",
             "setup_eval_env_client.sh",
@@ -876,74 +689,6 @@ class TestXPolicyLabAndComplianceFixes(unittest.TestCase):
                 self.assertIn("on", cmd)
                 stop()
                 self.assertFalse(alive())
-
-    def test_sse_read_timeout_never_expands_to_episode_deadline_and_retries(self) -> None:
-        from ari.runner.pure_api_runner import _SSEStreamError
-
-        seen_timeouts: list[float] = []
-
-        class _TimeoutOnceResp:
-            status = 200
-            headers = {"Content-Type": "text/event-stream"}
-
-            def __init__(self, should_timeout: bool):
-                self._should_timeout = should_timeout
-
-            def settimeout(self, val: float):
-                seen_timeouts.append(val)
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                return False
-
-            def __iter__(self):
-                return self
-
-            def __next__(self):
-                if self._should_timeout:
-                    raise TimeoutError("simulated per-read socket stall")
-                self._done = getattr(self, "_done", 0) + 1
-                if self._done == 1:
-                    return b'data: {"id":"ok","choices":[{"delta":{"content":"recovered"},"finish_reason":"stop"}]}\n'
-                if self._done == 2:
-                    return b"data: [DONE]\n"
-                raise StopIteration
-
-        # 1) Per-read TimeoutError while episode deadline is far away MUST raise retryable _SSEStreamError
-        #    and settimeout MUST be clamped to read_timeout (12.0), NOT expanded to rem (~2400s).
-        far_deadline = time.monotonic() + 2400.0
-        with self.assertRaises(_SSEStreamError):
-            _parse_sse_chat_completion(
-                _TimeoutOnceResp(should_timeout=True),
-                deadline_monotonic=far_deadline,
-                read_timeout=12.0,
-            )
-        self.assertTrue(seen_timeouts)
-        self.assertLessEqual(max(seen_timeouts), 12.05)
-
-        # 2) _call_chat_completions MUST retry after per-read SSE TimeoutError and succeed on attempt 2
-        seen_timeouts.clear()
-        calls = {"n": 0}
-
-        def _fake_urlopen(req, timeout=None):
-            calls["n"] += 1
-            return _TimeoutOnceResp(should_timeout=(calls["n"] == 1))
-
-        with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen), mock.patch("time.sleep"):
-            data, status, retries = _call_chat_completions(
-                base_url="https://example.invalid/v1",
-                api_key="test-key",
-                payload={"model": "m", "messages": []},
-                timeout=12.0,
-                max_retries=2,
-                deadline_monotonic=far_deadline,
-            )
-        self.assertEqual(status, 200)
-        self.assertEqual(retries, 1)
-        self.assertEqual(data["choices"][0]["message"]["content"], "recovered")
-        self.assertLessEqual(max(seen_timeouts), 12.05)
 
 
 if __name__ == "__main__":

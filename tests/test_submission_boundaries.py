@@ -123,7 +123,7 @@ def episode(tmp_path, monkeypatch):
         return (lambda: True), (lambda: None)
 
     monkeypatch.setattr(adapter, "_start_mcp_server", _fake_start_mcp)
-    monkeypatch.setattr(adapter, "run_pure_api_episode", lambda **k: {})
+    monkeypatch.setattr(adapter, "run_codex_episode", lambda **k: {})
     return env, api, seen, {"guardrails": "off"}
 
 
@@ -153,7 +153,7 @@ def test_initialization_and_finalization_never_mutate_evaluator(episode, monkeyp
         raise RuntimeError(failure)
 
     if failure == "config":
-        cfg["max_turns"] = "invalid"
+        cfg["max_wall_seconds"] = "invalid"
     elif failure == "constructor":
         monkeypatch.setattr(adapter, "_XPolicyLabAPI", fail)
     elif failure == "log_creation":
@@ -218,7 +218,7 @@ def test_command_is_logged_before_physics_and_survives_later_failures(episode, m
         return api
 
     monkeypatch.setattr(adapter, "_XPolicyLabAPI", construct)
-    monkeypatch.setattr(adapter, "run_pure_api_episode", runner)
+    monkeypatch.setattr(adapter, "run_codex_episode", runner)
     monkeypatch.setattr(adapter, "_dispatch_request", dispatch)
     monkeypatch.setattr(api, "save_observation", snapshot)
     monkeypatch.setattr(adapter, "_append_command", append)

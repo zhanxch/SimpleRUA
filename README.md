@@ -97,11 +97,12 @@ pytest -q tests/
 
 1. Copy or symlink `deploy/robodojo_xpolicylab/` into `RoboDojo/XPolicyLab/policy/SimpleRUA/`:
    ```bash
-   ln -sfn /path/to/RUI/deploy/robodojo_xpolicylab RoboDojo/XPolicyLab/policy/SimpleRUA
+   ln -sfn /path/to/SimpleRUA/deploy/robodojo_xpolicylab RoboDojo/XPolicyLab/policy/SimpleRUA
    ```
-2. Install **SimpleRUA** (`robot-use-interface`) and lightweight MCP runtime dependencies into the RoboDojo Python environment:
+2. Install **SimpleRUA** (`robot-use-interface`) and lightweight MCP runtime dependencies into the RoboDojo Python environment, and ensure the official Codex CLI (`@openai/codex`) is installed on the evaluation host:
    ```bash
-   bash RoboDojo/XPolicyLab/policy/SimpleRUA/install.sh /path/to/robodojo/python /path/to/RUI
+   bash RoboDojo/XPolicyLab/policy/SimpleRUA/install.sh /path/to/robodojo/python /path/to/SimpleRUA
+   npm install -g @openai/codex
    ```
 3. When opening a PR to `XPolicyLab/XPolicyLab`, register `"SimpleRUA"` in `CUSTOM_LOOPS` inside `XPolicyLab/tests/test_adapter_deploy_loops.py` alongside other client-side Agent Track adapters.
 
@@ -153,7 +154,7 @@ SimpleRUA/
 │   │   └── schemas.py               # Manifest/receipt schemas (ari.manifest.v1, ari.receipt.v1)
 │   ├── adapters/robodojo/           # 8-tool RoboDojo MCP server, hardware URDF IK & camera calibration, closed-loop primitives
 │   └── runner/
-│       └── pure_api_runner.py       # OpenAI-compatible MCP agent runner (18->6 hysteresis cache, raw_api_qa.v1 logging)
+│       └── codex_runner.py          # Isolated local Codex CLI MCP runner (raw_api_qa.v1 logging, zero secrets on disk)
 ├── deploy/robodojo_xpolicylab/      # Official XPolicyLab policy adapter (policy_name: SimpleRUA)
 └── tests/                           # Offline zero-GPU unit and conformance test suite
 ```
@@ -164,15 +165,16 @@ SimpleRUA/
 
 ### Runtime Defaults (`deploy/robodojo_xpolicylab/deploy.yml`)
 
-- **Model & Reasoning**: `model: gpt-6.3-astra` (`RUI_MODEL`), `reasoning_effort: xhigh` (`RUI_EFFORT`), zero cross-episode state (`experience_mode: none`), `max_turns: 200`, `max_wall_seconds: 7200`, `require_live_detail_description: true`.
-- **Prompt Cache Stability (`18→6` Hysteresis)**: Appends observation images up to `image_prune_trigger: 18`, then prunes in one batch to the latest `max_images_in_context: 6` images while freezing sorted tool schemas and deterministic `prompt_cache_key` (with automatic HTTP 400 fallback for endpoints without cache-key support).
-- **Transport Resilience**: `request_timeout: 300` seconds (`RUI_REQUEST_TIMEOUT`) and `max_retries: 8` (`RUI_MAX_RETRIES`) with continuous SSE wall-clock watchdogs and truncated-stream retry recovery.
+- **Model & Runner**: Official Codex CLI (`@openai/codex`) invoking `model: gpt-6.3-astra` (`RUI_MODEL`), `reasoning_effort: xhigh` (`RUI_EFFORT`), zero cross-episode state (`experience_mode: none`), `max_wall_seconds: 7200`, `mcp_tool_timeout_sec: 600`, `require_live_detail_description: true`.
+- **Execution Isolation**: Each episode launches an ephemeral read-only `codex exec` process (`--ignore-user-config --ignore-rules --ephemeral --sandbox read-only`) with all non-MCP built-in tools disabled and only the local 8-tool SimpleRUA MCP server mounted.
+- **Authentication**: Supports either `OPENAI_API_KEY` (+ optional `OPENAI_BASE_URL`) passed strictly via environment variables (never written to disk) or an existing authenticated `CODEX_HOME` (`RUI_CODEX_HOME` / `~/.codex`).
 
 ### Per-Episode Audit Artifacts
 
 Each episode writes a self-contained directory under `./results/simplerua/<task>_<timestamp_ns>/` (override via `RUI_RESULT_DIR`):
 
-- `api-raw-qa.jsonl` — Complete raw HTTP request/response records (`schema: "raw_api_qa.v1"`, API keys and `Authorization` headers excluded).
+- `codex-events.jsonl` — Complete sanitized Codex CLI JSONL event stream.
+- `api-raw-qa.jsonl` — Episode-level raw request/response summary (`schema: "raw_api_qa.v1"`, API keys excluded).
 - `messages.json` — Full multi-turn agent conversation transcript.
 - `prompt_system.txt` & `prompt_detail_description.txt` — Exact frozen system prompt and verbatim official RoboDojo Detail Description used for the episode.
 - `commands.jsonl` — Write-ahead pre-physics command requests paired with post-step execution results and observation paths.

@@ -1,3 +1,4 @@
-"""Minimal zero-harness OpenAI-compatible MCP runner for pure ARI evaluation."""
-from ari.runner.pure_api_runner import run_pure_api_episode
-__all__ = ["run_pure_api_episode"]
+"""Self-contained local Codex CLI MCP runner for SimpleRUA."""
+from ari.runner.codex_runner import resolve_codex_bin, run_codex_episode
+
+__all__ = ["resolve_codex_bin", "run_codex_episode"]
