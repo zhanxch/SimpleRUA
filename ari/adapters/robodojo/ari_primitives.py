@@ -256,8 +256,9 @@ def execute_ari_pick(api: Any, request: dict[str, Any]) -> dict[str, Any]:
             break
         s0 = api.step
         alive = api.run({side: seq})
+        stage_settle_max = min(SETTLE_MAX_STEPS, 2 if label in ("pre_grasp", "descend") else 4)
         settle = 0
-        while alive and settle < SETTLE_MAX_STEPS and float(np.max(np.abs(arm.joints() - arm.joint_target))) > SETTLE_TOL_RAD:
+        while alive and settle < stage_settle_max and float(np.max(np.abs(arm.joints() - arm.joint_target))) > SETTLE_TOL_RAD:
             alive = api.hold(1)
             settle += 1
         stage_receipts.append({"stage": label, "steps": api.step - s0, "settle_steps": settle})
@@ -387,8 +388,9 @@ def execute_ari_place(api: Any, request: dict[str, Any]) -> dict[str, Any]:
             break
         s0 = api.step
         alive = api.run({side: seq})
+        stage_settle_max = min(SETTLE_MAX_STEPS, 2 if label in ("pre_place", "place") else 4)
         settle = 0
-        while alive and settle < SETTLE_MAX_STEPS and float(np.max(np.abs(arm.joints() - arm.joint_target))) > SETTLE_TOL_RAD:
+        while alive and settle < stage_settle_max and float(np.max(np.abs(arm.joints() - arm.joint_target))) > SETTLE_TOL_RAD:
             alive = api.hold(1)
             settle += 1
         stage_receipts.append({"stage": label, "steps": api.step - s0, "settle_steps": settle})

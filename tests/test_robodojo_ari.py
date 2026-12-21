@@ -530,6 +530,107 @@ class TestRoboDojoPureARIMCP(unittest.TestCase):
         self.assertEqual(out["rejected"]["failure_mode"], "IK_BRANCH_FLIP")
         self.assertEqual(len(api.dispatched), 0)
 
+    def test_long_transit_compression_and_fine_motion_preservation(self):
+        """Bidirectional auto-retime compresses >=4 cm conservative transits without touching fine/hold/gripper segments."""
+        state = {
+            "left_ee_pose": [-0.345, 0.0, 0.95, 1.0, 0.0, 0.0, 0.0],
+            "left_ee_joint_state": [1.0],
+            "right_ee_pose": [0.055, 0.0, 0.95, 1.0, 0.0, 0.0, 0.0],
+            "right_ee_joint_state": [1.0],
+        }
+        # 1. Conservative 30 cm long-range transit requested at 30 steps -> compressed to ~16 steps (~0.50 m/s)
+        rows_long, info_long = compile_targets_with_autoretime(
+            state,
+            [{"steps": 30, "right": {"tcp_xyz": [0.50, 0.0, 0.95], "quaternion_wxyz": [1.0, 0.0, 0.0, 0.0], "gripper": 1.0}}],
+            max_rows=48,
+        )
+        self.assertTrue(info_long["auto_retimed"])
+        self.assertGreater(info_long["compressed_steps"], 10)
+        self.assertLessEqual(len(rows_long), 18)
+        self.assertGreaterEqual(len(rows_long), 14)
+
+        # 2. Short fine/pouring segment (2 cm, 12 steps) -> preserved verbatim
+        rows_fine, info_fine = compile_targets_with_autoretime(
+            state,
+            [{"steps": 12, "right": {"tcp_xyz": [0.22, 0.0, 0.95], "quaternion_wxyz": [1.0, 0.0, 0.0, 0.0], "gripper": 1.0}}],
+            max_rows=48,
+        )
+        self.assertFalse(info_fine["auto_retimed"])
+        self.assertEqual(len(rows_fine), 12)
+
+        # 3. Stationary dwell (0 cm, 10 steps) -> preserved verbatim
+        rows_hold, info_hold = compile_targets_with_autoretime(
+            state,
+            [{"steps": 10, "right": {"gripper": 1.0}}],
+            max_rows=48,
+        )
+        self.assertFalse(info_hold["auto_retimed"])
+        self.assertEqual(len(rows_hold), 10)
+
+        # 4. Long move with simultaneous gripper change (1.0 -> 0.0) -> preserved verbatim
+        rows_grip, info_grip = compile_targets_with_autoretime(
+            state,
+            [{"steps": 14, "right": {"tcp_xyz": [0.35, 0.0, 0.95], "quaternion_wxyz": [1.0, 0.0, 0.0, 0.0], "gripper": 0.0}}],
+            max_rows=48,
+        )
+        self.assertFalse(info_grip["auto_retimed"])
+        self.assertEqual(len(rows_grip), 14)
+
+    def test_primitive_stage_settle_cap_and_prompt_anchor(self):
+        """pick_and_verify / place_and_release cap pre-gripper contact settle <= 2 and prompt anchors on 32 rows."""
+        from ari.adapters.robodojo.ari_primitives import execute_ari_pick, execute_ari_place
+        from ari.adapters.robodojo.kinematics import GRIPPER_STEPS
+        from ari.adapters.robodojo.rag_tasks import GENERIC_ROBODOJO_ARI_SYSTEM_PROMPT
+
+        self.assertEqual(GRIPPER_STEPS, 6)
+        self.assertIn("up to 32 rows", GENERIC_ROBODOJO_ARI_SYSTEM_PROMPT)
+        self.assertNotIn("up to 48 rows", GENERIC_ROBODOJO_ARI_SYSTEM_PROMPT)
+
+        class _StaticLagArm:
+            def __init__(self, side: str):
+                self.tag = side
+                self.joint_target = np.zeros(6, dtype=float)
+                self.gripper_target = 1.0
+                self.tcp_to_ee = np.eye(4, dtype=float)
+            def joints(self):
+                # Always 0.02 rad off joint_target to simulate tabletop/cloth contact steady-state lag
+                return self.joint_target + 0.02
+            def ee(self):
+                return np.eye(4, dtype=float)
+            def tcp(self):
+                return np.eye(4, dtype=float)
+
+        class _LagAPI:
+            def __init__(self):
+                self.step = 0
+                self.over = False
+                self._arms = {"left": _StaticLagArm("left"), "right": _StaticLagArm("right")}
+            def arm(self, side: str):
+                return self._arms[side]
+            def _plan(self, arm, target, joints=None, start_ee=None):
+                return np.zeros((4, 6), dtype=float)
+            def run(self, seqs):
+                self.step += max(len(v) for v in seqs.values())
+                return True
+            def hold(self, n):
+                self.step += int(n)
+                return True
+
+        api = _LagAPI()
+        res = execute_ari_pick(api, {"arm": "right", "tcp_xyz": [0.10, -0.15, 0.82]})
+        by_stage = {st["stage"]: st for st in res["stages"]}
+        self.assertEqual(by_stage["pre_grasp"]["settle_steps"], 2)
+        self.assertEqual(by_stage["descend"]["settle_steps"], 2)
+        self.assertEqual(by_stage["grasp_close"]["steps"], 6)
+        self.assertEqual(by_stage["lift"]["settle_steps"], 4)
+
+        res_p = execute_ari_place(api, {"arm": "right", "tcp_xyz": [0.10, -0.15, 0.82]})
+        by_stage_p = {st["stage"]: st for st in res_p["stages"]}
+        self.assertEqual(by_stage_p["pre_place"]["settle_steps"], 2)
+        self.assertEqual(by_stage_p["place"]["settle_steps"], 2)
+        self.assertEqual(by_stage_p["release_open"]["steps"], 6)
+        self.assertEqual(by_stage_p["retreat"]["settle_steps"], 4)
+
 
 if __name__ == "__main__":
     unittest.main()

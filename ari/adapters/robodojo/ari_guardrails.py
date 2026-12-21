@@ -29,6 +29,12 @@ MAX_ROW_ROT_RAD = 0.35
 # Physically-matched ARX-X5 25 Hz step bounds (within 5.0 rad/s actuator velocity spec).
 COMFORT_ROW_TRANS_M = 0.022
 COMFORT_ROW_ROT_RAD = 0.15
+# Long-range transit compression bounds: compress conservative >=4 cm free-space transits
+# to ARX-X5 cruise speed (0.50 m/s, 3.75 rad/s) while preserving stationary holds,
+# gripper transitions, and <4 cm fine contact/pouring segments verbatim.
+TRANSIT_COMPRESS_MIN_TRANS_M = 0.04
+TRANSIT_COMPRESS_ROW_TRANS_M = 0.020
+TRANSIT_COMPRESS_ROW_ROT_RAD = 0.15
 
 # Public ARX-X5 parallel-jaw span (URDF joint7/joint8: [0.0, 0.044] m each -> 0.088 m).
 X5_MAX_GRIPPER_WIDTH_M = X5A_MAX_GRIPPER_WIDTH_M
@@ -132,8 +138,16 @@ def compile_targets_with_autoretime(
     *,
     max_rows: int = 32,
     comfort_retime: bool = False,
+    compress_long_transit: bool = True,
 ) -> tuple[list[list[float]], dict[str, Any]]:
-    """Compile target segments with ARX-X5 hardware-matched smooth retiming."""
+    """Compile target segments with ARX-X5 hardware-matched bidirectional retiming.
+
+    - Stretches segments whose requested steps would exceed actuator step limits.
+    - When `compress_long_transit=True` (default), compresses overly conservative long-range
+      transit segments (>= 4 cm, no gripper transition) to ARX-X5 cruise speed (0.50 m/s,
+      3.75 rad/s), while preserving stationary holds, gripper transitions, and < 4 cm fine
+      contact/pouring segments verbatim.
+    """
     from scipy.spatial.transform import Rotation
 
     if not isinstance(segments, list) or not segments:
@@ -144,10 +158,13 @@ def compile_targets_with_autoretime(
     def _compute_retimed(trans_lim: float, rot_lim: float) -> tuple[list[dict[str, Any]], int]:
         position: dict[str, np.ndarray] = {}
         rotation: dict[str, Rotation] = {}
+        grip: dict[str, float] = {}
         for side in ("left", "right"):
             pose = state[f"{side}_ee_pose"]
             position[side] = np.asarray(pose[:3], dtype=float)
             rotation[side] = Rotation.from_quat(np.asarray(pose[3:])[[1, 2, 3, 0]])
+            g_arr = state.get(f"{side}_ee_joint_state")
+            grip[side] = float(g_arr[0]) if g_arr else 1.0
 
         retimed: list[dict[str, Any]] = []
         total = 0
@@ -157,9 +174,13 @@ def compile_targets_with_autoretime(
                 raise ValueError("Target segments need integer steps >= 1")
             if not any(seg.get(s) for s in ("left", "right")):
                 raise ValueError("Specify an arm target or explicit gripper hold")
-            min_needed = count
+            hard_needed = 1
+            max_seg_trans = 0.0
+            max_seg_rot = 0.0
+            gripper_changed = False
             next_pos = dict(position)
             next_rot = dict(rotation)
+            next_grip = dict(grip)
             for side in ("left", "right"):
                 target = seg.get(side) or {}
                 end_rot = rotation[side]
@@ -182,16 +203,42 @@ def compile_targets_with_autoretime(
                 if len(tcp) != 3 or not all(math.isfinite(x) for x in tcp):
                     raise ValueError("tcp_xyz requires three finite metres")
                 end_pos = np.asarray(tcp, dtype=float) - end_rot.apply([TCP_OFFSET_M, 0, 0])
+                val_g = target.get("gripper")
+                if val_g is not None:
+                    val_gf = float(val_g)
+                    if abs(val_gf - grip[side]) > 1e-3:
+                        gripper_changed = True
+                    next_grip[side] = val_gf
                 trans_norm = float(np.linalg.norm(end_pos - position[side]))
                 rot_norm = float(np.linalg.norm((end_rot * rotation[side].inv()).as_rotvec()))
+                max_seg_trans = max(max_seg_trans, trans_norm)
+                max_seg_rot = max(max_seg_rot, rot_norm)
                 req_trans = int(math.ceil(trans_norm / (trans_lim - 1e-4))) if trans_norm > 0 else 1
                 req_rot = int(math.ceil(rot_norm / (rot_lim - 1e-3))) if rot_norm > 0 else 1
-                min_needed = max(min_needed, req_trans, req_rot)
+                hard_needed = max(hard_needed, req_trans, req_rot)
                 next_pos[side] = end_pos
                 next_rot[side] = end_rot
-            retimed.append(copy_segment(seg, min_needed))
-            total += min_needed
-            position, rotation = next_pos, next_rot
+
+            if (
+                compress_long_transit
+                and not comfort_retime
+                and not gripper_changed
+                and max_seg_trans >= TRANSIT_COMPRESS_MIN_TRANS_M
+            ):
+                cruise_trans = int(math.ceil(max_seg_trans / (TRANSIT_COMPRESS_ROW_TRANS_M - 1e-4)))
+                cruise_rot = (
+                    int(math.ceil(max_seg_rot / (TRANSIT_COMPRESS_ROW_ROT_RAD - 1e-3)))
+                    if max_seg_rot > 1e-4
+                    else 1
+                )
+                cruise_steps = max(2, cruise_trans, cruise_rot)
+                eff_steps = max(min(count, cruise_steps), hard_needed)
+            else:
+                eff_steps = max(count, hard_needed)
+
+            retimed.append(copy_segment(seg, eff_steps))
+            total += eff_steps
+            position, rotation, grip = next_pos, next_rot, next_grip
         return retimed, total
 
     if comfort_retime:
@@ -208,7 +255,7 @@ def compile_targets_with_autoretime(
     if total_steps > max_rows:
         raise ValueError(
             f"Target segments require at least {total_steps} steps (> {max_rows} row cap); "
-            "split into closer intermediate waypoints or use pick_and_verify / place_and_release."
+            "split into closer intermediate targets or use pick_and_verify / place_and_release."
         )
 
     actions = compile_targets(state, retimed_segments, max_rows=max_rows)
@@ -217,6 +264,7 @@ def compile_targets_with_autoretime(
         "auto_retimed": changed,
         "original_steps": orig_steps,
         "compiled_rows": len(actions),
+        "compressed_steps": max(0, orig_steps - len(actions)),
         "retimed_steps_per_segment": [int(s["steps"]) for s in retimed_segments],
     }
 
