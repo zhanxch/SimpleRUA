@@ -19,7 +19,7 @@ General Execution Protocol (identical across all tasks):
    - For coordinated dual-arm trajectories, sliding/pushing, tilting/pouring, hanging, or fine relative adjustments, use `execute_chunk(targets=[...])` with `approach_preset` + `jaw_yaw_deg` (or `quaternion_wxyz`; auto-retimed smoothly up to 32 rows) and `execute_joint_hold` for stationary gripper actions. Use `execute_chunk(return_home=True, ...)` to open both grippers and return both arms home in parallel.
    - When sliding/aligning an object on a plane without lifting it, decouple rotation from translation or guide it deliberately using `planar_transform` measurements rather than blind off-center nudges.
 4. Always inspect `ari.receipt.v1` (`achieved_pose`, `grasp_status`, `stopped_reason`, `rejection_failure_mode`, `actionable_guidance`) and fresh RGB before the next step. Never resubmit an identical rejected motion.
-5. Before calling `return_home=True` or finishing, visually verify the post-release scene (with `zoom_inspect` / `measure_geometry` when alignment, orientation, flatness, or containment matters)."""
+5. Once the main manipulation is completed, do NOT spend extra steps on unnecessary stationary `execute_joint_hold` waits. Call `execute_chunk(return_home=True, ...)` directly to retract both arms out of view, then inspect the unobstructed post-return RGB scene (using `zoom_inspect` / `measure_geometry` only if needed) and perform a corrective action only if there is a clear, substantive defect."""
 
 
 def build_compliant_robodojo_prompt(detail_description: str) -> str:
