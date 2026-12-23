@@ -15,10 +15,12 @@ from mcp import Client
 from ari.adapters.robodojo.ari_guardrails import (
     compile_targets_with_autoretime,
     execute_ari_delta,
+    subdivide_joint_step,
     validate_joint_hold,
 )
 from ari.adapters.robodojo.x5_embodiment import (
     X5A_BRANCH_FLIP_RAD,
+    X5A_MAX_JOINT_STEP_RAD,
     X5CPUPlanner,
     extract_camera_calibration_from_obs,
     fk_link6,
@@ -530,61 +532,114 @@ class TestRoboDojoPureARIMCP(unittest.TestCase):
         self.assertEqual(out["rejected"]["failure_mode"], "IK_BRANCH_FLIP")
         self.assertEqual(len(api.dispatched), 0)
 
-    def test_long_transit_compression_and_fine_motion_preservation(self):
-        """Bidirectional auto-retime compresses >=4 cm conservative transits without touching fine/hold/gripper segments."""
-        state = {
+    def test_comfort_retime_and_fully_open_only_transit_compression(self):
+        """Default autoretime keeps comfort_retime=True, compresses ONLY strictly fully-open (1.0) >=4 cm transits, and preserves all closed/partial-jaw/fine motions."""
+        open_state = {
             "left_ee_pose": [-0.345, 0.0, 0.95, 1.0, 0.0, 0.0, 0.0],
             "left_ee_joint_state": [1.0],
             "right_ee_pose": [0.055, 0.0, 0.95, 1.0, 0.0, 0.0, 0.0],
             "right_ee_joint_state": [1.0],
         }
-        # 1. Conservative 30 cm long-range transit requested at 30 steps -> compressed to ~16 steps (~0.50 m/s)
-        rows_long, info_long = compile_targets_with_autoretime(
-            state,
+        closed_state = dict(open_state, right_ee_joint_state=[0.0])
+        partial_wide_state = dict(open_state, right_ee_joint_state=[0.55])
+        partial_align_state = dict(open_state, right_ee_joint_state=[0.91])
+        mixed_hold_state = dict(open_state, left_ee_joint_state=[0.0], right_ee_joint_state=[1.0])
+
+        # 1. Strictly fully-open (1.0) conservative 30 cm empty-hand transit (30 steps) -> compressed to comfort cruise (~14 steps)
+        rows_open, info_open = compile_targets_with_autoretime(
+            open_state,
             [{"steps": 30, "right": {"tcp_xyz": [0.50, 0.0, 0.95], "quaternion_wxyz": [1.0, 0.0, 0.0, 0.0], "gripper": 1.0}}],
             max_rows=48,
         )
-        self.assertTrue(info_long["auto_retimed"])
-        self.assertGreater(info_long["compressed_steps"], 10)
-        self.assertLessEqual(len(rows_long), 18)
-        self.assertGreaterEqual(len(rows_long), 14)
+        self.assertTrue(info_open["auto_retimed"])
+        self.assertGreater(info_open["compressed_steps"], 10)
+        self.assertEqual(len(rows_open), 14)
 
-        # 2. Short fine/pouring segment (2 cm, 12 steps) -> preserved verbatim
+        # 2. Closed (0.0) deliberate slow 30 cm cloth fold / drag (30 steps) -> preserved verbatim
+        rows_closed, info_closed = compile_targets_with_autoretime(
+            closed_state,
+            [{"steps": 30, "right": {"tcp_xyz": [0.50, 0.0, 0.95], "quaternion_wxyz": [1.0, 0.0, 0.0, 0.0], "gripper": 0.0}}],
+            max_rows=48,
+        )
+        self.assertFalse(info_closed["auto_retimed"])
+        self.assertEqual(info_closed["compressed_steps"], 0)
+        self.assertEqual(len(rows_closed), 30)
+
+        # 3. Partial-jaw (<1.0) holds (0.55 wide tile & 0.91 finger-spacing) -> preserved verbatim
+        for st_p, g_p in ((partial_wide_state, 0.55), (partial_align_state, 0.91)):
+            rows_p, info_p = compile_targets_with_autoretime(
+                st_p,
+                [{"steps": 30, "right": {"tcp_xyz": [0.50, 0.0, 0.95], "quaternion_wxyz": [1.0, 0.0, 0.0, 0.0], "gripper": g_p}}],
+                max_rows=48,
+            )
+            self.assertFalse(info_p["auto_retimed"])
+            self.assertEqual(info_p["compressed_steps"], 0)
+            self.assertEqual(len(rows_p), 30)
+
+        # 4. Rapid 15 cm closed move requested in 5 steps -> comfort_retime=True stretches smoothly to >= 7 steps
+        rows_fast, info_fast = compile_targets_with_autoretime(
+            closed_state,
+            [{"steps": 5, "right": {"tcp_xyz": [0.35, 0.0, 0.95], "quaternion_wxyz": [1.0, 0.0, 0.0, 0.0], "gripper": 0.0}}],
+            max_rows=48,
+        )
+        self.assertTrue(info_fast["auto_retimed"])
+        self.assertEqual(info_fast["compressed_steps"], 0)
+        self.assertGreaterEqual(len(rows_fast), 7)
+
+        # 5. Stationary holding left arm (0.0) + moving fully-open right arm (1.0, 20 cm) -> compresses cleanly
+        rows_mix, info_mix = compile_targets_with_autoretime(
+            mixed_hold_state,
+            [{"steps": 25, "right": {"tcp_xyz": [0.40, 0.0, 0.95], "quaternion_wxyz": [1.0, 0.0, 0.0, 0.0], "gripper": 1.0}}],
+            max_rows=48,
+        )
+        self.assertTrue(info_mix["auto_retimed"])
+        self.assertGreater(info_mix["compressed_steps"], 10)
+        self.assertLessEqual(len(rows_mix), 11)
+
+        # 6. Short fine (<4 cm), stationary dwell, and gripper transition -> preserved verbatim
         rows_fine, info_fine = compile_targets_with_autoretime(
-            state,
+            open_state,
             [{"steps": 12, "right": {"tcp_xyz": [0.22, 0.0, 0.95], "quaternion_wxyz": [1.0, 0.0, 0.0, 0.0], "gripper": 1.0}}],
             max_rows=48,
         )
         self.assertFalse(info_fine["auto_retimed"])
         self.assertEqual(len(rows_fine), 12)
 
-        # 3. Stationary dwell (0 cm, 10 steps) -> preserved verbatim
         rows_hold, info_hold = compile_targets_with_autoretime(
-            state,
+            open_state,
             [{"steps": 10, "right": {"gripper": 1.0}}],
             max_rows=48,
         )
         self.assertFalse(info_hold["auto_retimed"])
         self.assertEqual(len(rows_hold), 10)
 
-        # 4. Long move with simultaneous gripper change (1.0 -> 0.0) -> preserved verbatim
         rows_grip, info_grip = compile_targets_with_autoretime(
-            state,
+            open_state,
             [{"steps": 14, "right": {"tcp_xyz": [0.35, 0.0, 0.95], "quaternion_wxyz": [1.0, 0.0, 0.0, 0.0], "gripper": 0.0}}],
             max_rows=48,
         )
         self.assertFalse(info_grip["auto_retimed"])
         self.assertEqual(len(rows_grip), 14)
 
-    def test_primitive_stage_settle_cap_and_prompt_anchor(self):
-        """pick_and_verify / place_and_release cap pre-gripper contact settle <= 2 and prompt anchors on 32 rows."""
+    def test_restored_official_defaults_and_prompt_protocol(self):
+        """Official ARX-X5 kinematics defaults (4.0/10.0/8/settle=10), 32-row anchor, Rule 5, and advisory self-budget."""
         from ari.adapters.robodojo.ari_primitives import execute_ari_pick, execute_ari_place
-        from ari.adapters.robodojo.kinematics import GRIPPER_STEPS
+        from ari.adapters.robodojo.kinematics import (
+            GRIPPER_STEPS,
+            MAX_JOINT_ACCEL,
+            MAX_JOINT_SPEED,
+            SETTLE_MAX_STEPS,
+        )
         from ari.adapters.robodojo.rag_tasks import GENERIC_ROBODOJO_ARI_SYSTEM_PROMPT
 
-        self.assertEqual(GRIPPER_STEPS, 6)
+        self.assertEqual(MAX_JOINT_SPEED, 4.0)
+        self.assertEqual(MAX_JOINT_ACCEL, 10.0)
+        self.assertEqual(GRIPPER_STEPS, 8)
+        self.assertEqual(SETTLE_MAX_STEPS, 10)
         self.assertIn("up to 32 rows", GENERIC_ROBODOJO_ARI_SYSTEM_PROMPT)
         self.assertNotIn("up to 48 rows", GENERIC_ROBODOJO_ARI_SYSTEM_PROMPT)
+        self.assertIn("estimated_step_budget", GENERIC_ROBODOJO_ARI_SYSTEM_PROMPT)
+        self.assertIn("return_home=True", GENERIC_ROBODOJO_ARI_SYSTEM_PROMPT)
 
         class _StaticLagArm:
             def __init__(self, side: str):
@@ -593,7 +648,7 @@ class TestRoboDojoPureARIMCP(unittest.TestCase):
                 self.gripper_target = 1.0
                 self.tcp_to_ee = np.eye(4, dtype=float)
             def joints(self):
-                # Always 0.02 rad off joint_target to simulate tabletop/cloth contact steady-state lag
+                # Always 0.02 rad off joint_target to simulate contact steady-state lag
                 return self.joint_target + 0.02
             def ee(self):
                 return np.eye(4, dtype=float)
@@ -619,17 +674,174 @@ class TestRoboDojoPureARIMCP(unittest.TestCase):
         api = _LagAPI()
         res = execute_ari_pick(api, {"arm": "right", "tcp_xyz": [0.10, -0.15, 0.82]})
         by_stage = {st["stage"]: st for st in res["stages"]}
-        self.assertEqual(by_stage["pre_grasp"]["settle_steps"], 2)
-        self.assertEqual(by_stage["descend"]["settle_steps"], 2)
-        self.assertEqual(by_stage["grasp_close"]["steps"], 6)
-        self.assertEqual(by_stage["lift"]["settle_steps"], 4)
+        self.assertEqual(by_stage["pre_grasp"]["settle_steps"], 10)
+        self.assertEqual(by_stage["descend"]["settle_steps"], 10)
+        self.assertEqual(by_stage["grasp_close"]["steps"], 8)
+        self.assertEqual(by_stage["lift"]["settle_steps"], 10)
 
         res_p = execute_ari_place(api, {"arm": "right", "tcp_xyz": [0.10, -0.15, 0.82]})
         by_stage_p = {st["stage"]: st for st in res_p["stages"]}
-        self.assertEqual(by_stage_p["pre_place"]["settle_steps"], 2)
-        self.assertEqual(by_stage_p["place"]["settle_steps"], 2)
-        self.assertEqual(by_stage_p["release_open"]["steps"], 6)
-        self.assertEqual(by_stage_p["retreat"]["settle_steps"], 4)
+        self.assertEqual(by_stage_p["pre_place"]["settle_steps"], 10)
+        self.assertEqual(by_stage_p["place"]["settle_steps"], 10)
+        self.assertEqual(by_stage_p["release_open"]["steps"], 8)
+        self.assertEqual(by_stage_p["retreat"]["settle_steps"], 10)
+
+    def test_hardware_joint_step_subdivision(self):
+        """Joint jumps in (0.20, pi/2) auto-subdivide to <=0.20 rad/tick; <=0.20 adds 0 extra steps; >pi/2 rejects."""
+        q0 = np.zeros(6, dtype=float)
+        q_small = np.array([0.15, 0.0, 0.0, 0.0, 0.0, 0.0])
+        q_med = np.array([0.55, -0.25, 0.0, 0.0, 0.0, 0.0])
+
+        pts_small = subdivide_joint_step(q0, q_small)
+        self.assertEqual(len(pts_small), 1)
+        np.testing.assert_allclose(pts_small[0], q_small)
+
+        pts_med = subdivide_joint_step(q0, q_med)
+        self.assertEqual(len(pts_med), 3)
+        prev = q0
+        for p in pts_med:
+            self.assertLessEqual(float(np.max(np.abs(p - prev))), X5A_MAX_JOINT_STEP_RAD + 1e-9)
+            prev = p
+        np.testing.assert_allclose(pts_med[-1], q_med)
+
+        class _FakeArm:
+            def __init__(self, side: str):
+                self.side = side
+                self._q = np.zeros(6, dtype=float)
+                self.joint_target = self._q.copy()
+                self.gripper_target = 1.0
+            def joints(self):
+                return self._q.copy()
+            def ee(self):
+                return fk_link6(self.side, self._q)
+
+        class _StepPlanner:
+            def __init__(self, target_q: np.ndarray):
+                self._target_q = target_q
+            def solve_ik_to_joint(self, seed, pose7):
+                return {"status": "Success", "joint_value": self._target_q.tolist()}
+
+        class _SubdivAPI:
+            def __init__(self, q_right_goal: np.ndarray):
+                self.step = 0
+                self.over = False
+                self.action_keys = {
+                    "left": {"arm": "left_arm_joint_state", "gripper": "left_ee_joint_state"},
+                    "right": {"arm": "right_arm_joint_state", "gripper": "right_ee_joint_state"},
+                }
+                self.geometry = type("G", (), {"matrix_to_pose": staticmethod(matrix_to_pose)})()
+                self._arms = {"left": _FakeArm("left"), "right": _FakeArm("right")}
+                self._planners = {
+                    "left": _StepPlanner(np.zeros(6, dtype=float)),
+                    "right": _StepPlanner(q_right_goal),
+                }
+                self.commands = []
+            def arm(self, side: str):
+                return self._arms[side]
+            def planner(self, side: str):
+                return self._planners[side]
+            def step_action(self, cmd):
+                self.commands.append(cmd)
+                self._arms["left"]._q = np.asarray(cmd["left_arm_joint_state"], dtype=float)
+                self._arms["right"]._q = np.asarray(cmd["right_arm_joint_state"], dtype=float)
+                self.step += 1
+
+        # 0.55 rad jump -> auto-subdivided into 3 steps, each <= 0.20 rad
+        api = _SubdivAPI(q_med)
+        res = execute_ari_delta(api, [[0.0] * 6 + [1.0] + [0.0] * 6 + [1.0]], guardrails="on")
+        self.assertEqual(res["executed_rows"], 1)
+        self.assertEqual(res["executed_sim_steps"], 3)
+        self.assertEqual(res["hardware_subdivision"]["subdivided_rows"], 1)
+        self.assertEqual(res["hardware_subdivision"]["extra_substeps"], 2)
+        prev_r = np.zeros(6, dtype=float)
+        for cmd in api.commands:
+            cur_r = np.asarray(cmd["right_arm_joint_state"], dtype=float)
+            self.assertLessEqual(float(np.max(np.abs(cur_r - prev_r))), X5A_MAX_JOINT_STEP_RAD + 1e-9)
+            prev_r = cur_r
+
+        # > pi/2 jump -> still rejected as IK_BRANCH_FLIP (0 steps executed)
+        api_flip = _SubdivAPI(np.array([X5A_BRANCH_FLIP_RAD + 0.1, 0.0, 0.0, 0.0, 0.0, 0.0]))
+        res_flip = execute_ari_delta(api_flip, [[0.0] * 6 + [1.0] + [0.0] * 6 + [1.0]], guardrails="on")
+        self.assertEqual(res_flip["stopped_reason"], "ik_rejected")
+        self.assertEqual(res_flip["rejected"]["failure_mode"], "IK_BRANCH_FLIP")
+        self.assertEqual(res_flip["executed_sim_steps"], 0)
+
+    def test_advisory_self_step_budget_mcp_flow(self):
+        """Agent-authored estimated_step_budget persists across MCP calls as advisory-only telemetry with 8 tools."""
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                _make_obs_workspace(root, step=0)
+                mem = EpisodeMemory(workspace=root, output=root / "out", task="generic_task", no_rag=True, controller="delta")
+                (root / "out").mkdir(parents=True, exist_ok=True)
+                step_box = {"step": 0}
+
+                async def _fake_submit(request):
+                    step_box["step"] += 12
+                    _make_obs_workspace(root, step=step_box["step"])
+                    return {
+                        "result": {
+                            "submitted_rows": 12,
+                            "executed_rows": 12,
+                            "executed_sim_steps": 12,
+                            "discarded_rows": 0,
+                            "action_steps": 12,
+                            "step": step_box["step"],
+                            "episode_over": False,
+                            "stopped_reason": "completed",
+                        }
+                    }
+
+                mem.submit = AsyncMock(side_effect=_fake_submit)
+                server = create_server(mem, ari_config=RoboDojoARIConfig.from_flags(ari_mode="ari_v2", no_rag=True))
+                async with Client(server) as client:
+                    tools = {t.name: t for t in (await client.list_tools()).tools}
+                    self.assertEqual(len(tools), 8)
+                    # Verify no agent-facing speed/accel knobs exposed
+                    pick_tool = tools["pick_and_verify"]
+                    pick_schema = getattr(pick_tool, "input_schema", None) or getattr(pick_tool, "inputSchema", {})
+                    pick_props = set((pick_schema or {}).get("properties", {}).keys())
+                    self.assertNotIn("max_joint_speed", pick_props)
+                    self.assertNotIn("max_joint_accel", pick_props)
+                    self.assertIn("estimated_step_budget", pick_props)
+
+                    # First call sets clean self-budget = 20 -> step 12 => on_track
+                    r1 = await client.call_tool(
+                        "execute_joint_hold",
+                        {"subgoal": "Initial hold", "steps": 8, "estimated_step_budget": 20},
+                    )
+                    p1 = json.loads(r1.content[0].text)
+                    sb1 = p1["ari_receipt"]["self_budget"]
+                    self.assertEqual(sb1["estimated_step_budget"], 20)
+                    self.assertEqual(sb1["elapsed_steps"], 12)
+                    self.assertEqual(sb1["remaining_estimated_steps"], 8)
+                    self.assertEqual(sb1["pacing_status"], "on_track")
+                    self.assertNotIn("advisory_only", sb1)
+
+                    # Second call omits estimated_step_budget -> persisted automatically; step 24 / 20 = 1.20 => tight_no_detours
+                    r2 = await client.call_tool(
+                        "execute_joint_hold",
+                        {"subgoal": "Second hold", "steps": 8},
+                    )
+                    p2 = json.loads(r2.content[0].text)
+                    sb2 = p2["ari_receipt"]["self_budget"]
+                    self.assertEqual(sb2["estimated_step_budget"], 20)
+                    self.assertEqual(sb2["elapsed_steps"], 24)
+                    self.assertEqual(sb2["remaining_estimated_steps"], -4)
+                    self.assertEqual(sb2["pacing_status"], "tight_no_detours")
+                    self.assertNotIn("advisory_only", sb2)
+
+                    # Third call -> step 36 / 20 = 1.80 => overtime_cutoff_risk
+                    r3 = await client.call_tool(
+                        "execute_joint_hold",
+                        {"subgoal": "Third hold", "steps": 8},
+                    )
+                    p3 = json.loads(r3.content[0].text)
+                    sb3 = p3["ari_receipt"]["self_budget"]
+                    self.assertEqual(sb3["elapsed_steps"], 36)
+                    self.assertEqual(sb3["pacing_status"], "overtime_cutoff_risk")
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":

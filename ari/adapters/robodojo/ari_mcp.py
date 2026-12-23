@@ -50,7 +50,7 @@ from ari.adapters.robodojo.ari_guardrails import (
     compile_targets_with_autoretime,
     validate_joint_hold,
 )
-from ari.adapters.robodojo.x5_embodiment import X5A_BRANCH_FLIP_RAD
+from ari.adapters.robodojo.x5_embodiment import X5A_BRANCH_FLIP_RAD, X5A_MAX_JOINT_STEP_RAD
 from ari.adapters.robodojo.mcp.schemas import DeltaSegment, TargetSegment, Waypoint
 from ari.adapters.robodojo.rag_execution import expand_delta_actions, validate_chunk
 
@@ -164,8 +164,41 @@ def attach_ari_runtime(memory: Any, config: V3ARIConfig) -> V3ARIConfig:
     memory.no_rag = True
     memory.ari_obs_counter = 0
     memory.ari_last_obs_id = None
+    memory.ari_self_step_budget = None
     memory.ari_experience = _NullExperienceHook()
     return config
+
+
+def _record_self_step_budget(memory: Any, estimated_step_budget: int | None) -> int | None:
+    """Store or update the agent's self-authored advisory step budget (zero evaluator oracle)."""
+    if estimated_step_budget is not None:
+        val = int(estimated_step_budget)
+        if val > 0:
+            memory.ari_self_step_budget = val
+    cur = getattr(memory, "ari_self_step_budget", None)
+    return int(cur) if cur is not None and int(cur) > 0 else None
+
+
+def _build_self_budget_info(memory: Any, elapsed_steps: int) -> dict[str, Any] | None:
+    """Build pacing telemetry comparing local elapsed steps against the agent's own step budget."""
+    budget = getattr(memory, "ari_self_step_budget", None)
+    if budget is None or int(budget) <= 0:
+        return None
+    b = int(budget)
+    s = int(elapsed_steps)
+    ratio = s / float(b)
+    if ratio <= 0.85:
+        pacing_status = "on_track"
+    elif ratio <= 1.25:
+        pacing_status = "tight_no_detours"
+    else:
+        pacing_status = "overtime_cutoff_risk"
+    return {
+        "estimated_step_budget": b,
+        "elapsed_steps": s,
+        "remaining_estimated_steps": b - s,
+        "pacing_status": pacing_status,
+    }
 
 
 def next_obs_id(memory: Any, step: int) -> str:
@@ -188,6 +221,7 @@ def build_ari_manifest(*, config: RoboDojoARIConfig, task: str = "", controller:
     if config.guardrails != "off":
         guard_meta.update(
             branch_flip_limit_rad=round(float(X5A_BRANCH_FLIP_RAD), 4),
+            max_joint_step_rad=round(float(X5A_MAX_JOINT_STEP_RAD), 4),
             tcp_watchdog_m=0.04,
         )
 
@@ -250,6 +284,7 @@ def build_ari_receipt(
     phase_hint: str = "INIT_APPROACH",
     experience_update: dict[str, Any] | None = None,
     retime_info: dict[str, Any] | None = None,
+    self_budget: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build standardized `ari.receipt.v1` causal receipt for every execute_chunk / rejection."""
     step_after = int(state.get("step", exec_result.get("step", 0)))
@@ -306,6 +341,10 @@ def build_ari_receipt(
     )
     if retime_info and retime_info.get("auto_retimed"):
         receipt["auto_retime"] = retime_info
+    if exec_result.get("hardware_subdivision"):
+        receipt["hardware_subdivision"] = exec_result["hardware_subdivision"]
+    if self_budget is not None:
+        receipt["self_budget"] = self_budget
     if exec_result.get("gripper_warnings"):
         receipt["gripper_warnings"] = exec_result["gripper_warnings"]
     if experience_update is not None:
@@ -390,6 +429,9 @@ def build_ari_observation_result(
         packet["execution"] = receipt
     if ari_receipt is not None:
         packet["ari_receipt"] = ari_receipt
+    self_budget = _build_self_budget_info(memory, step)
+    if self_budget is not None:
+        packet["self_budget"] = self_budget
     if initial_experience is not None:
         packet["experience_initial"] = initial_experience
 
@@ -732,9 +774,14 @@ def register_ari_motion_tools(server: Any, memory: Any, read_only: Any) -> None:
         segments: list[DeltaSegment] | None = None,
         targets: list[TargetSegment] | None = None,
         return_home: bool = False,
+        estimated_step_budget: int | None = None,
         cameras: list[Literal["head", "wrist_l", "wrist_r"]] = ["head"],
     ) -> CallToolResult:
-        """Execute 1-48 delta rows via targets/segments/actions/return_home with ARI guardrails & ari.receipt.v1."""
+        """Execute 1-48 delta rows via targets/segments/actions/return_home with ARI guardrails & ari.receipt.v1.
+
+        Optional `estimated_step_budget`: agent-authored advisory 25 Hz step budget (pass once after step-0 observe
+        to track elapsed steps against your own plan; purely advisory, never truncates execution).
+        """
         if config.require_plan == "on" and memory.plan is None:
             raise ToolError("record_plan must precede execution")
         if return_home and (actions or segments or targets):
@@ -742,6 +789,7 @@ def register_ari_motion_tools(server: Any, memory: Any, read_only: Any) -> None:
         if not return_home and sum(bool(value) for value in (actions, segments, targets)) != 1:
             raise ToolError("Choose exactly one of actions, segments or targets")
 
+        _record_self_step_budget(memory, estimated_step_budget)
         encoding = [s.model_dump() for s in segments] if segments else None
         target_values = [s.model_dump(exclude_none=True) for s in targets] if targets else None
 
@@ -758,7 +806,11 @@ def register_ari_motion_tools(server: Any, memory: Any, read_only: Any) -> None:
                     compiled_actions = expand_delta_actions(actions, encoding, max_rows=48)
                 elif target_values:
                     compiled_actions, retime_info = compile_targets_with_autoretime(
-                        st_before["action_state"], target_values, max_rows=48, comfort_retime=False
+                        st_before["action_state"],
+                        target_values,
+                        max_rows=48,
+                        comfort_retime=True,
+                        compress_long_transit=True,
                     )
             except ValueError as exc:
                 obs_id = next_obs_id(memory, step_before)
@@ -786,6 +838,7 @@ def register_ari_motion_tools(server: Any, memory: Any, read_only: Any) -> None:
                     step_before=step_before,
                     phase_hint=exp_mgr.phase,
                     experience_update=exp_upd,
+                    self_budget=_build_self_budget_info(memory, step_before),
                 )
                 memory.audit("execute_chunk", dict(subgoal=subgoal, error=str(exc)), {"ari_receipt": ari_rec})
                 return build_ari_observation_result(memory, list(cameras), receipt=err_result, ari_receipt=ari_rec)
@@ -825,6 +878,7 @@ def register_ari_motion_tools(server: Any, memory: Any, read_only: Any) -> None:
                 phase_hint=exp_mgr.phase,
                 experience_update=exp_upd,
                 retime_info=retime_info,
+                self_budget=_build_self_budget_info(memory, int(st_after.get("step", 0))),
             )
             memory.audit("execute_chunk", request, {"result": exec_res, "ari_receipt": ari_rec})
             return build_ari_observation_result(memory, list(cameras), receipt=exec_res, ari_receipt=ari_rec)
@@ -836,11 +890,13 @@ def register_ari_motion_tools(server: Any, memory: Any, read_only: Any) -> None:
             steps: int = 8,
             left_gripper: float | None = None,
             right_gripper: float | None = None,
+            estimated_step_budget: int | None = None,
             cameras: list[Literal["head", "wrist_l", "wrist_r"]] = ["head", "wrist_r"],
         ) -> CallToolResult:
             """IK-free stationary joint hold for safe gripper close/open/settle without IK branch flips."""
             if config.require_plan == "on" and memory.plan is None:
                 raise ToolError("record_plan must precede execution")
+            _record_self_step_budget(memory, estimated_step_budget)
             try:
                 jh = validate_joint_hold(
                     dict(steps=steps, left_gripper=left_gripper, right_gripper=right_gripper),
@@ -867,6 +923,7 @@ def register_ari_motion_tools(server: Any, memory: Any, read_only: Any) -> None:
                     step_before=step_before,
                     phase_hint=exp_mgr.phase,
                     experience_update=exp_upd,
+                    self_budget=_build_self_budget_info(memory, int(st_after.get("step", 0))),
                 )
                 memory.audit("execute_joint_hold", request, {"result": exec_res, "ari_receipt": ari_rec})
                 return build_ari_observation_result(memory, list(cameras), receipt=exec_res, ari_receipt=ari_rec)
@@ -909,11 +966,13 @@ def register_ari_motion_tools(server: Any, memory: Any, read_only: Any) -> None:
         lift_m: float = 0.10,
         grasp_gripper: float = 0.0,
         allow_down45_fallback: bool = True,
+        estimated_step_budget: int | None = None,
         cameras: list[Literal["head", "wrist_l", "wrist_r"]] | None = None,
     ) -> CallToolResult:
         """Atomic closed-loop pick (0-step IK pre-plan + down->down45 fallback + smooth grasp/lift + jaw-width receipt)."""
         if config.require_plan == "on" and memory.plan is None:
             raise ToolError("record_plan must precede execution")
+        _record_self_step_budget(memory, estimated_step_budget)
         eff_cams = list(cameras) if cameras else ["head", "wrist_l" if arm == "left" else "wrist_r"]
         async with memory.lock:
             st_before = memory.state()
@@ -947,6 +1006,7 @@ def register_ari_motion_tools(server: Any, memory: Any, read_only: Any) -> None:
                 step_before=step_before,
                 phase_hint=exp_mgr.phase,
                 experience_update=exp_upd,
+                self_budget=_build_self_budget_info(memory, int(st_after.get("step", 0))),
             )
             if exec_res.get("grasp_status"):
                 ari_rec["grasp_status"] = exec_res["grasp_status"]
@@ -964,11 +1024,13 @@ def register_ari_motion_tools(server: Any, memory: Any, read_only: Any) -> None:
         retreat_m: float = 0.10,
         release_gripper: float = 1.0,
         allow_down45_fallback: bool = True,
+        estimated_step_budget: int | None = None,
         cameras: list[Literal["head", "wrist_l", "wrist_r"]] | None = None,
     ) -> CallToolResult:
         """Atomic closed-loop place (0-step IK pre-plan + smooth descend + open/settle + vertical retreat)."""
         if config.require_plan == "on" and memory.plan is None:
             raise ToolError("record_plan must precede execution")
+        _record_self_step_budget(memory, estimated_step_budget)
         eff_cams = list(cameras) if cameras else ["head", "wrist_l" if arm == "left" else "wrist_r"]
         async with memory.lock:
             st_before = memory.state()
@@ -1002,6 +1064,7 @@ def register_ari_motion_tools(server: Any, memory: Any, read_only: Any) -> None:
                 step_before=step_before,
                 phase_hint=exp_mgr.phase,
                 experience_update=exp_upd,
+                self_budget=_build_self_budget_info(memory, int(st_after.get("step", 0))),
             )
             memory.audit("place_and_release", request, {"result": exec_res, "ari_receipt": ari_rec})
             return build_ari_observation_result(memory, eff_cams, receipt=exec_res, ari_receipt=ari_rec)

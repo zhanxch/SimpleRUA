@@ -20,6 +20,7 @@ from .x5_embodiment import (
     X5A_BRANCH_FLIP_RAD,
     X5A_JOINT_LIMITS,
     X5A_MAX_GRIPPER_WIDTH_M,
+    X5A_MAX_JOINT_STEP_RAD,
 )
 
 GUARDRAIL_MODES = ("on", "off")
@@ -29,12 +30,13 @@ MAX_ROW_ROT_RAD = 0.35
 # Physically-matched ARX-X5 25 Hz step bounds (within 5.0 rad/s actuator velocity spec).
 COMFORT_ROW_TRANS_M = 0.022
 COMFORT_ROW_ROT_RAD = 0.15
-# Long-range transit compression bounds: compress conservative >=4 cm free-space transits
-# to ARX-X5 cruise speed (0.50 m/s, 3.75 rad/s) while preserving stationary holds,
-# gripper transitions, and <4 cm fine contact/pouring segments verbatim.
+# Long-range empty-hand transit compression: only when every moving arm is strictly
+# fully open (gripper == 1.0) with no gripper transition and >=4 cm travel, compress
+# overly conservative transits to the existing ARX-X5 comfort cruise bounds
+# (COMFORT_ROW_TRANS_M, COMFORT_ROW_ROT_RAD). Closed/partial-jaw segments (<1.0),
+# stationary holds, gripper transitions, and <4 cm fine segments are preserved verbatim.
 TRANSIT_COMPRESS_MIN_TRANS_M = 0.04
-TRANSIT_COMPRESS_ROW_TRANS_M = 0.020
-TRANSIT_COMPRESS_ROW_ROT_RAD = 0.15
+GRIPPER_FULLY_OPEN_TOL = 1e-3
 
 # Public ARX-X5 parallel-jaw span (URDF joint7/joint8: [0.0, 0.044] m each -> 0.088 m).
 X5_MAX_GRIPPER_WIDTH_M = X5A_MAX_GRIPPER_WIDTH_M
@@ -137,16 +139,19 @@ def compile_targets_with_autoretime(
     segments: list[dict[str, Any]],
     *,
     max_rows: int = 32,
-    comfort_retime: bool = False,
+    comfort_retime: bool = True,
     compress_long_transit: bool = True,
 ) -> tuple[list[list[float]], dict[str, Any]]:
-    """Compile target segments with ARX-X5 hardware-matched bidirectional retiming.
+    """Compile target segments with ARX-X5 hardware-matched smooth retiming.
 
-    - Stretches segments whose requested steps would exceed actuator step limits.
-    - When `compress_long_transit=True` (default), compresses overly conservative long-range
-      transit segments (>= 4 cm, no gripper transition) to ARX-X5 cruise speed (0.50 m/s,
-      3.75 rad/s), while preserving stationary holds, gripper transitions, and < 4 cm fine
-      contact/pouring segments verbatim.
+    - When `comfort_retime=True` (default), stretches fast segments into smooth ARX-X5
+      comfort bounds (0.022 m/step, 0.15 rad/step), relaxing smoothly toward hard row
+      bounds (0.035 m/step, 0.35 rad/step) only if needed to fit within `max_rows`.
+    - When `compress_long_transit=True` (default), compresses overly conservative >=4 cm
+      empty-hand transits to the same comfort bounds ONLY when every moving arm stays
+      strictly fully open (gripper == 1.0) with no gripper transition. Any closed or
+      partial-jaw (<1.0) manipulation, stationary hold, gripper transition, or <4 cm
+      fine alignment is preserved verbatim.
     """
     from scipy.spatial.transform import Rotation
 
@@ -178,6 +183,8 @@ def compile_targets_with_autoretime(
             max_seg_trans = 0.0
             max_seg_rot = 0.0
             gripper_changed = False
+            any_arm_moved = False
+            all_moving_arms_fully_open = True
             next_pos = dict(position)
             next_rot = dict(rotation)
             next_grip = dict(grip)
@@ -211,6 +218,10 @@ def compile_targets_with_autoretime(
                     next_grip[side] = val_gf
                 trans_norm = float(np.linalg.norm(end_pos - position[side]))
                 rot_norm = float(np.linalg.norm((end_rot * rotation[side].inv()).as_rotvec()))
+                if trans_norm > 1e-3 or rot_norm > 1e-3:
+                    any_arm_moved = True
+                    if grip[side] < 1.0 - GRIPPER_FULLY_OPEN_TOL or next_grip[side] < 1.0 - GRIPPER_FULLY_OPEN_TOL:
+                        all_moving_arms_fully_open = False
                 max_seg_trans = max(max_seg_trans, trans_norm)
                 max_seg_rot = max(max_seg_rot, rot_norm)
                 req_trans = int(math.ceil(trans_norm / (trans_lim - 1e-4))) if trans_norm > 0 else 1
@@ -221,13 +232,14 @@ def compile_targets_with_autoretime(
 
             if (
                 compress_long_transit
-                and not comfort_retime
                 and not gripper_changed
+                and any_arm_moved
+                and all_moving_arms_fully_open
                 and max_seg_trans >= TRANSIT_COMPRESS_MIN_TRANS_M
             ):
-                cruise_trans = int(math.ceil(max_seg_trans / (TRANSIT_COMPRESS_ROW_TRANS_M - 1e-4)))
+                cruise_trans = int(math.ceil(max_seg_trans / (COMFORT_ROW_TRANS_M - 1e-4)))
                 cruise_rot = (
-                    int(math.ceil(max_seg_rot / (TRANSIT_COMPRESS_ROW_ROT_RAD - 1e-3)))
+                    int(math.ceil(max_seg_rot / (COMFORT_ROW_ROT_RAD - 1e-3)))
                     if max_seg_rot > 1e-4
                     else 1
                 )
@@ -398,6 +410,29 @@ def _solve_checked_joint_command(
     return joint_cmd, None
 
 
+def subdivide_joint_step(
+    q_prev: np.ndarray,
+    q_next: np.ndarray,
+    *,
+    max_step_rad: float = X5A_MAX_JOINT_STEP_RAD,
+) -> list[np.ndarray]:
+    """Split a joint transition exceeding hardware actuator step limit into uniform substeps.
+
+    Derived strictly from ARX-X5's public actuator velocity limit (5.0 rad/s at 25 Hz -> 0.20 rad/step),
+    preventing single-tick velocity/PD impulses near stretched or wrist-rotated IK poses without
+    rejecting valid continuous motions.
+    """
+    prev = np.asarray(q_prev, dtype=float).reshape(-1)
+    nxt = np.asarray(q_next, dtype=float).reshape(-1)
+    dq = nxt - prev
+    max_dq = float(np.max(np.abs(dq))) if dq.size else 0.0
+    limit = max(1e-6, float(max_step_rad))
+    if max_dq <= limit + 1e-9:
+        return [nxt.copy()]
+    n = max(1, int(math.ceil(max_dq / limit)))
+    return [prev + (k / n) * dq for k in range(1, n + 1)]
+
+
 def execute_ari_delta(
     api: Any,
     actions: list[list[float]],
@@ -417,7 +452,10 @@ def execute_ari_delta(
     tracking_abort: dict[str, Any] | None = None
     last_command: dict[str, Any] | None = None
     completed_rows = 0
+    subdivided_rows = 0
+    extra_substeps = 0
     targets = {side: api.arm(side).ee().copy() for side in ("left", "right")}
+    prev_cmd_q = {side: api.arm(side).joints().copy() for side in ("left", "right")}
 
     for row in actions:
         if api.over:
@@ -432,8 +470,38 @@ def execute_ari_delta(
             rejected = rej
             break
 
-        api.step_action(cmd)
-        last_command = cmd
+        q_sols = {
+            side: np.asarray(cmd[api.action_keys[side]["arm"]], dtype=float)
+            for side in ("left", "right")
+        }
+        n_sub = 1
+        if guard_active:
+            max_dq_both = max(
+                float(np.max(np.abs(q_sols[side] - prev_cmd_q[side])))
+                for side in ("left", "right")
+            )
+            if max_dq_both > X5A_MAX_JOINT_STEP_RAD + 1e-9:
+                n_sub = max(1, int(math.ceil(max_dq_both / X5A_MAX_JOINT_STEP_RAD)))
+
+        if n_sub == 1:
+            api.step_action(cmd)
+            last_command = cmd
+        else:
+            subdivided_rows += 1
+            extra_substeps += n_sub - 1
+            for k in range(1, n_sub + 1):
+                if api.over:
+                    break
+                frac = k / n_sub
+                sub_cmd: dict[str, Any] = {}
+                for side, offset in (("left", 0), ("right", 7)):
+                    q_interp = prev_cmd_q[side] + frac * (q_sols[side] - prev_cmd_q[side])
+                    sub_cmd[api.action_keys[side]["arm"]] = q_interp.tolist()
+                    sub_cmd[api.action_keys[side]["gripper"]] = [float(row[offset + 6])]
+                api.step_action(sub_cmd)
+                last_command = sub_cmd
+
+        prev_cmd_q = {side: q_sols[side].copy() for side in ("left", "right")}
         targets = next_t
 
         error: dict[str, float] = {}
@@ -454,7 +522,8 @@ def execute_ari_delta(
                     dict(
                         step=api.step,
                         delta_row=row,
-                        command=cmd,
+                        command=last_command,
+                        substeps=n_sub,
                         tracking_error_m=error,
                         tracking_error_xyz_m=error_xyz,
                     )
@@ -464,7 +533,7 @@ def execute_ari_delta(
             if hasattr(action_log, "flush"):
                 action_log.flush()
 
-        receipts.append(dict(step=api.step, tracking_error_m=error, tracking_error_xyz_m=error_xyz))
+        receipts.append(dict(step=api.step, substeps=n_sub, tracking_error_m=error, tracking_error_xyz_m=error_xyz))
         completed_rows += 1
 
         if guard_active and max(error.values()) > 0.04:
@@ -486,7 +555,7 @@ def execute_ari_delta(
         "guardrails": "on" if guard_active else "off",
         "submitted_rows": len(actions),
         "executed_rows": completed_rows,
-        "executed_sim_steps": len(receipts),
+        "executed_sim_steps": api.step - before,
         "executed_waypoints": 0,
         "action_steps": api.step - before,
         "discarded_rows": max(0, len(actions) - completed_rows),
@@ -496,6 +565,12 @@ def execute_ari_delta(
         "episode_over": api.over,
         "stopped_reason": stopped_reason,
     }
+    if subdivided_rows > 0:
+        result["hardware_subdivision"] = {
+            "max_joint_step_rad": round(float(X5A_MAX_JOINT_STEP_RAD), 4),
+            "subdivided_rows": subdivided_rows,
+            "extra_substeps": extra_substeps,
+        }
     if rejected is not None:
         result["rejected"] = rejected
     if tracking_abort is not None:

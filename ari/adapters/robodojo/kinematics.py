@@ -16,15 +16,15 @@ CONTROL_HZ = 25.0
 SETTLE_STEPS = int(os.environ.get("ARI_SETTLE_STEPS", 0))
 SETTLE_TOL_RAD = float(os.environ.get("ARI_SETTLE_TOL", 0.01))
 SETTLE_MAX_STEPS = int(os.environ.get("ARI_SETTLE_MAX", 10))
-GRIPPER_STEPS = int(os.environ.get("ARI_GRIPPER_STEPS", 6))
+GRIPPER_STEPS = int(os.environ.get("ARI_GRIPPER_STEPS", 8))
 
 # Physical ARX-X5 workspace bounds and actuator kinematics constants
 WORKSPACE = {"x": (-0.75, 0.75), "y": (-0.75, 0.60), "z": (0.74, 1.45)}
 TCP_OFFSET_M = 0.145  # end-link (link6) to fingertip midpoint along tool +X
 
 # Official ARX-X5 actuator velocity/acceleration limits & straight-line IK spacing
-MAX_JOINT_SPEED = 4.0      # rad/s (within 5 rad/s simulator limit)
-MAX_JOINT_ACCEL = 10.0     # rad/s^2
+MAX_JOINT_SPEED = 4.0      # rad/s (within 5.0 rad/s simulator actuator velocity limit)
+MAX_JOINT_ACCEL = 10.0     # rad/s^2 (official ARX-X5 cuRobo acceleration limit)
 MIN_STEPS = 2
 WAYPOINT_SPACING_M = 0.02
 WAYPOINT_SPACING_DEG = 5.0
